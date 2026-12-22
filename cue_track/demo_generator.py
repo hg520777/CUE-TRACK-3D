@@ -1,31 +1,50 @@
-"""Generate synthetic 4-shot 9-ball showcase data for the built-in 3D interactive demo.
+"""Generate physically authentic 4-shot 9-ball showcase data using a 720 Hz rigid-body solver.
 
-Pure deterministic billiards kinematics (2540 x 1270 mm table, R = 28.575 mm, 30 fps)
-with ZERO real broadcast footage or match data. Verifies zero penetration, clean shot
-corridors, and exact 0.000 mm inter-shot closure before writing demo_analysis.json.
+Exact Python port of `web/physics3d.js` (sliding/rolling cloth friction, elastic
+ball-ball collision with throw/spin transfer, cushion restitution + English kick,
+and finite pocket jaws) on a standard 2540 x 1270 mm table (R = 28.575 mm, 30 fps).
+Zero copyrighted footage, zero hand-keyframed cheats, 0.000 mm inter-shot closure.
 """
 import json
 import math
 from pathlib import Path
+import cv2 as cv
 import numpy as np
 
 from cue_track.forensic.camera_pnp import BALL_RADIUS_MM, TABLE_SIZE_MM, project_points_2d
 from cue_track.forensic.qa_gates import check_clear_line, check_no_penetration, check_shot_closure
 from cue_track.infer_english import infer as infer_english
 
-L, W = float(TABLE_SIZE_MM[0]), float(TABLE_SIZE_MM[1])
-R = float(BALL_RADIUS_MM)
+# SI constants matching web/physics3d.js exactly
+R_M = 0.028575
+L_M = 2.54
+W_M = 1.27
+HZ = 120
+SUB = 6
+DT = 1.0 / (HZ * SUB)  # 1/720 s
+SAMPLE_EVERY = (HZ * SUB) // 30  # 24 sub-steps per 30 fps frame
 FPS = 30
 
-# Pocket codes matching web/physics3d.js and tests/test_physics.mjs
-POCKETS = {
-    "TL": np.array([0.0, 0.0]),
-    "ML": np.array([W, 0.0]),
-    "BL": np.array([L, 0.0]),
-    "TR": np.array([0.0, W]),
-    "MR": np.array([W, W]),
-    "BR": np.array([L, W]),
-}
+L_MM, W_MM = float(TABLE_SIZE_MM[0]), float(TABLE_SIZE_MM[1])
+R_MM = float(BALL_RADIUS_MM)
+
+POCKETS_M = [
+    ("TL", (0.0, 0.0)),
+    ("ML", (W_M, 0.0)),
+    ("BL", (L_M, 0.0)),
+    ("TR", (0.0, W_M)),
+    ("MR", (W_M, W_M)),
+    ("BR", (L_M, W_M)),
+]
+POCKET_MAP_M = dict(POCKETS_M)
+
+# Finite cushion rails with circular jaw contacts matching web/physics3d.js
+RAILS_M = []
+for _y in (0.0, W_M):
+    for _x in (0.0, W_M):
+        RAILS_M.append((_x + 0.066, _y, _x + W_M - 0.066, _y))
+for _x in (0.0, L_M):
+    RAILS_M.append((_x, 0.066, _x, W_M - 0.066))
 
 # Synthetic overhead broadcast corners (1920x1080) ordered [FL, FR, NR, NL]
 CORNERS_PX = np.array(
@@ -35,131 +54,358 @@ CORNERS_PX = np.array(
 
 
 def _overhead_homography():
-    import cv2 as cv
-
-    board = np.float32([[0, 0], [0, W], [L, W], [L, 0]])
+    board = np.float32([[0, 0], [0, W_MM], [L_MM, W_MM], [L_MM, 0]])
     H = cv.getPerspectiveTransform(np.float32(CORNERS_PX), board)
     return H / np.cbrt(np.linalg.det(H))
 
 
-def _unit(v):
-    v = np.asarray(v, dtype=float)
-    return v / max(np.linalg.norm(v), 1e-9)
+def _clamp(v, b):
+    return min(b, max(-b, v))
 
 
-def _ease_out(u):
-    u = float(np.clip(u, 0.0, 1.0))
-    return 1.0 - (1.0 - u) ** 2
+def _loss(v, b):
+    return v - _clamp(v, b)
 
 
-def _polyline_track(waypoints, frame_indices, total_frames):
-    """Build a smooth polyline path of length total_frames passing through waypoints."""
-    pts = [np.asarray(p, dtype=float) for p in waypoints]
-    fs = [int(f) for f in frame_indices]
-    out = np.zeros((total_frames, 2), dtype=float)
-    out[: fs[0] + 1] = pts[0]
-    for (p0, p1), (f0, f1) in zip(zip(pts, pts[1:]), zip(fs, fs[1:])):
-        seg_n = max(1, f1 - f0)
-        for k in range(seg_n + 1):
-            u = k / seg_n
-            out[f0 + k] = p0 + u * (p1 - p0)
-    out[fs[-1] :] = pts[-1]
-    return out
+def _unit2(v):
+    dx, dy = float(v[0]), float(v[1])
+    l = math.hypot(dx, dy) or 1.0
+    return (dx / l, dy / l)
 
 
-def _decel_track(p0, p1, f0, f1, total_frames):
-    out = np.zeros((total_frames, 2), dtype=float)
-    p0 = np.asarray(p0, dtype=float)
-    p1 = np.asarray(p1, dtype=float)
-    out[: f0 + 1] = p0
-    seg_n = max(1, f1 - f0)
-    for k in range(seg_n + 1):
-        out[f0 + k] = p0 + _ease_out(k / seg_n) * (p1 - p0)
-    out[f1:] = p1
-    return out
+def _spin_vec(d, speed, tip_x, tip_y):
+    k = 2.5 * speed / R_M
+    return (-d[1] * tip_y * k, d[0] * tip_y * k, tip_x * k)
 
 
-def _rail_bounce_xy(start, target_rail_pt, end, f_start, f_rail, f_end, total_frames):
-    """Linear segment from start->rail, decelerating segment from rail->end."""
-    out = np.zeros((total_frames, 2), dtype=float)
-    p0 = np.asarray(start, dtype=float)
-    pr = np.asarray(target_rail_pt, dtype=float)
-    p1 = np.asarray(end, dtype=float)
-    out[: f_start + 1] = p0
-    n1 = max(1, f_rail - f_start)
-    for k in range(n1 + 1):
-        out[f_start + k] = p0 + (k / n1) * (pr - p0)
-    n2 = max(1, f_end - f_rail)
-    for k in range(n2 + 1):
-        out[f_rail + k] = pr + _ease_out(k / n2) * (p1 - pr)
-    out[f_end:] = p1
-    return out
+def _body(ball_id, pos_m):
+    return {
+        "id": int(ball_id),
+        "x": float(pos_m[0]),
+        "y": float(pos_m[1]),
+        "vx": 0.0,
+        "vy": 0.0,
+        "wx": 0.0,
+        "wy": 0.0,
+        "wz": 0.0,
+        "rails": 0,
+        "down": False,
+        "pocket": None,
+    }
 
 
-def _format_tracks(raw_xy, pot_frames, H_inv):
-    tracks = {}
-    for ball_id, arr in raw_xy.items():
-        uv = project_points_2d(arr, H_inv)
-        pot_f = pot_frames.get(ball_id)
-        rows = []
-        for i in range(len(arr)):
-            if pot_f is not None and i > pot_f:
-                rows.append(None)
-            else:
-                x, y = float(arr[i, 0]), float(arr[i, 1])
-                u, v = float(uv[i, 0]), float(uv[i, 1])
-                rows.append([round(x, 2), round(y, 2), round(u, 2), round(v, 2), "T"])
-        tracks[str(ball_id)] = rows
-    return tracks
+def _cloth_step(b, dt):
+    sx = b["vx"] - b["wy"] * R_M
+    sy = b["vy"] + b["wx"] * R_M
+    slip = math.hypot(sx, sy)
+    if slip > 1e-6:
+        k = min(2.0 / 7.0, 0.205 * 9.81 * dt / slip)
+        b["vx"] -= sx * k
+        b["vy"] -= sy * k
+        b["wx"] -= 2.5 * sy * k / R_M
+        b["wy"] += 2.5 * sx * k / R_M
+    else:
+        spd = math.hypot(b["vx"], b["vy"]) or 1e-12
+        k = max(0.0, 1.0 - 0.018 * 9.81 * dt / spd)
+        b["vx"] *= k
+        b["vy"] *= k
+        b["wx"] = -b["vy"] / R_M
+        b["wy"] = b["vx"] / R_M
+    b["wz"] = _loss(b["wz"], 10.0 * dt)
 
 
-def _cue_distance(path_xy):
-    return float(np.linalg.norm(np.diff(path_xy, axis=0), axis=1).sum())
+def _collide(a, b):
+    x = b["x"] - a["x"]
+    y = b["y"] - a["y"]
+    d = math.hypot(x, y)
+    if d >= 2.0 * R_M or not d:
+        return False
+    nx, ny = x / d, y / d
+    dep = (2.0 * R_M - d) * 0.5
+    a["x"] -= nx * dep
+    a["y"] -= ny * dep
+    b["x"] += nx * dep
+    b["y"] += ny * dep
+    vx = a["vx"] - b["vx"]
+    vy = a["vy"] - b["vy"]
+    vn = vx * nx + vy * ny
+    if vn <= 0.0:
+        return False
+    j = 0.5 * (1.0 + 0.956) * vn
+    slip = vy * nx - vx * ny + R_M * (a["wz"] + b["wz"])
+    t = _clamp(slip / 7.0, 0.042 * j)
+    ix = j * nx - t * ny
+    iy = j * ny + t * nx
+    a["vx"] -= ix
+    a["vy"] -= iy
+    b["vx"] += ix
+    b["vy"] += iy
+    a["wz"] -= 2.5 * t / R_M
+    b["wz"] -= 2.5 * t / R_M
+    vz = R_M * ((a["wx"] + b["wx"]) * ny - (a["wy"] + b["wy"]) * nx)
+    torque = 2.5 * _clamp(vz / 5.0, math.sqrt(max(0.0, (0.042 * j) ** 2 - t * t))) / R_M
+    for o in (a, b):
+        o["wx"] -= torque * ny
+        o["wy"] += torque * nx
+    return True
 
 
-def _build_shot(
-    shot_id,
-    start_frame,
-    strike_local,
-    rest_local,
-    total_frames,
-    target_ball,
-    raw_xy,
-    pot_frames,
-    events,
-    H_inv,
-    is_break=False,
-    speed=None,
-    cue_type="big",
-    label=None,
+def _rail_code(nx, ny):
+    # Inward normal: F rail has nx>0, N rail has nx<0, L rail has ny>0, R rail has ny<0
+    if abs(nx) >= abs(ny):
+        return "F" if nx > 0 else "N"
+    return "L" if ny > 0 else "R"
+
+
+def _bounce(b, nx, ny, depth):
+    b["x"] += nx * depth
+    b["y"] += ny * depth
+    vn = b["vx"] * nx + b["vy"] * ny
+    if vn >= 0.0:
+        return None
+    j = -1.81 * vn
+    t = _clamp(-(b["vy"] * nx - b["vx"] * ny - R_M * b["wz"]) * 2.0 / 7.0, 0.17 * j)
+    b["vx"] += nx * j - ny * t
+    b["vy"] += ny * j + nx * t
+    b["wz"] -= 2.5 * t / R_M
+    b["rails"] += 1
+    return _rail_code(nx, ny)
+
+
+def _boundary(b):
+    """Return ('pot', code) or ('rail', code) or None."""
+    if R_M < b["x"] < L_M - R_M and R_M < b["y"] < W_M - R_M:
+        return None
+    for code, (px, py) in POCKETS_M:
+        rad = 0.048 if px == W_M else 0.051
+        if math.hypot(b["x"] - px, b["y"] - py) < rad:
+            b["down"] = True
+            b["pocket"] = code
+            b["x"], b["y"] = px, py
+            b["vx"] = b["vy"] = b["wx"] = b["wy"] = b["wz"] = 0.0
+            return ("pot", code)
+    hit_rail = None
+    for x0, y0, x1, y1 in RAILS_M:
+        dx = b["x"] - max(x0, min(x1, b["x"]))
+        dy = b["y"] - max(y0, min(y1, b["y"]))
+        d = math.hypot(dx, dy)
+        if 0.0 < d < R_M:
+            rc = _bounce(b, dx / d, dy / d, R_M - d)
+            if rc:
+                hit_rail = ("rail", rc)
+    return hit_rail
+
+
+def _aim_dir(cue_m, target_m, pocket_code=None, is_break=False):
+    if is_break or pocket_code is None:
+        return _unit2((target_m[0] - cue_m[0], target_m[1] - cue_m[1]))
+    pk = POCKET_MAP_M[pocket_code]
+    normal = _unit2((pk[0] - target_m[0], pk[1] - target_m[1]))
+    ghost = (target_m[0] - 2.0 * R_M * normal[0], target_m[1] - 2.0 * R_M * normal[1])
+    return _unit2((ghost[0] - cue_m[0], ghost[1] - cue_m[1]))
+
+
+def _simulate_shot(
+    positions_m,
+    target_id,
+    aim_dir,
+    speed,
+    tip_x,
+    tip_y,
+    pre_frames=15,
+    hold_frames=12,
+    max_seconds=12.0,
 ):
-    tracks = _format_tracks(raw_xy, pot_frames, H_inv)
-    hit_local = events[0]["frame"] - start_frame
-    cue_moves = np.linalg.norm(np.diff(raw_xy[0], axis=0), axis=1)
-    if speed is None:
-        v_slice = cue_moves[max(0, strike_local):max(strike_local + 1, hit_local)]
-        speed = round(float(np.clip(np.mean(v_slice) * 0.03, 0.8, 10.5)), 2)
+    """Run 720 Hz rigid-body simulation and sample 30 fps tracks + events."""
+    ball_ids = sorted(positions_m.keys())
+    balls = [_body(bid, positions_m[bid]) for bid in ball_ids]
+    cue = balls[0]
+    assert cue["id"] == 0
+
+    cue["vx"] = aim_dir[0] * speed
+    cue["vy"] = aim_dir[1] * speed
+    cue["wx"], cue["wy"], cue["wz"] = _spin_vec(aim_dir, speed, tip_x, tip_y)
+
+    # Pre-strike stillness
+    init_snap = {b["id"]: (b["x"], b["y"]) for b in balls}
+    samples = [dict(init_snap) for _ in range(pre_frames)]
+    pot_sample_idx = {}
+    events = []  # local frame indices
+    struck = False
+    max_obj_speed = 0.0
+    max_steps = int(max_seconds / DT)
+    last_contact_step = {}
+    last_rail_step = {}
+
+    for step in range(1, max_steps + 1):
+        local_f = pre_frames + (step + SAMPLE_EVERY - 1) // SAMPLE_EVERY
+        for b in balls:
+            if b["down"]:
+                continue
+            if b is cue and not struck and cue["rails"] == 0:
+                a = 0.00012 * b["wz"] * DT
+                b["vx"], b["vy"] = b["vx"] + a * b["vy"], b["vy"] - a * b["vx"]
+            _cloth_step(b, DT)
+            b["x"] += DT * b["vx"]
+            b["y"] += DT * b["vy"]
+            res = _boundary(b)
+            if res:
+                kind, code = res
+                if kind == "pot":
+                    pot_sample_idx[b["id"]] = local_f
+                    events.append({
+                        "local_frame": local_f,
+                        "kind": "pot",
+                        "ball": b["id"],
+                        "other": code,
+                        "xy": [round(b["x"] * 1000.0, 2), round(b["y"] * 1000.0, 2)],
+                    })
+                elif kind == "rail":
+                    prev_s = last_rail_step.get(b["id"], -999)
+                    if step - prev_s > 18:
+                        events.append({
+                            "local_frame": local_f,
+                            "kind": "rail",
+                            "ball": b["id"],
+                            "other": code,
+                            "xy": [round(b["x"] * 1000.0, 2), round(b["y"] * 1000.0, 2)],
+                        })
+                        last_rail_step[b["id"]] = step
+
+        for i in range(len(balls)):
+            for j in range(i + 1, len(balls)):
+                a, b = balls[i], balls[j]
+                if not a["down"] and not b["down"] and _collide(a, b):
+                    if i == 0:
+                        struck = True
+                    pair = (a["id"], b["id"])
+                    if step - last_contact_step.get(pair, -999) > 12:
+                        events.append({
+                            "local_frame": local_f,
+                            "kind": "collision",
+                            "ball": a["id"],
+                            "other": b["id"],
+                            "xy": [
+                                round((a["x"] + b["x"]) * 500.0, 2),
+                                round((a["y"] + b["y"]) * 500.0, 2),
+                            ],
+                        })
+                        last_contact_step[pair] = step
+
+        for b in balls:
+            if b["id"] == target_id and not b["down"]:
+                max_obj_speed = max(max_obj_speed, math.hypot(b["vx"], b["vy"]))
+
+        if step % SAMPLE_EVERY == 0:
+            snap = {}
+            for b in balls:
+                if b["down"]:
+                    # Record exact pocket center on pot frame; None thereafter
+                    if len(samples) <= pot_sample_idx.get(b["id"], -1):
+                        snap[b["id"]] = (b["x"], b["y"])
+                    else:
+                        snap[b["id"]] = None
+                else:
+                    snap[b["id"]] = (b["x"], b["y"])
+            samples.append(snap)
+            if all(
+                b["down"] or (math.hypot(b["vx"], b["vy"]) < 0.004 and math.hypot(b["wx"], b["wy"]) * R_M < 0.004)
+                for b in balls
+            ):
+                break
+
+    # Ensure every potted ball has its exact pocket center on its pot frame
+    for bid, pf in pot_sample_idx.items():
+        if pf < len(samples):
+            pk = next(b["pocket"] for b in balls if b["id"] == bid)
+            samples[pf][bid] = POCKET_MAP_M[pk]
+            for idx in range(pf + 1, len(samples)):
+                samples[idx][bid] = None
+
+    rest_local = len(samples) - 1
+    end_snap = dict(samples[-1])
+    for _ in range(hold_frames):
+        samples.append(dict(end_snap))
+
+    # Build final resting dict (only remaining balls on table)
+    next_positions = {}
+    for b in balls:
+        if not b["down"]:
+            next_positions[b["id"]] = (b["x"], b["y"])
+
+    return {
+        "samples": samples,
+        "events": events,
+        "strike_local": pre_frames,
+        "rest_local": rest_local,
+        "potted": sorted(pot_sample_idx.keys()),
+        "next_positions": next_positions,
+        "scratch": cue["down"],
+        "cue_rails": cue["rails"],
+        "max_obj_speed": max_obj_speed,
+        "duration_sec": len(samples) / FPS,
+    }
+
+
+def _pack_shot(shot_id, offset, target_id, sim, H_inv, speed, cue_type="big", is_break=False, label=None):
+    total_frames = len(sim["samples"])
+    ball_ids = sorted(sim["samples"][0].keys())
+    tracks = {}
+    for bid in ball_ids:
+        valid_xy = []
+        valid_idx = []
+        for i, snap in enumerate(sim["samples"]):
+            pt = snap[bid]
+            if pt is not None:
+                valid_xy.append([pt[0] * 1000.0, pt[1] * 1000.0])
+                valid_idx.append(i)
+        arr_mm = np.array(valid_xy, dtype=float)
+        uv = project_points_2d(arr_mm, H_inv)
+        rows = [None] * total_frames
+        for row_i, (x, y), (u, v) in zip(valid_idx, arr_mm, uv):
+            rows[row_i] = [round(float(x), 2), round(float(y), 2), round(float(u), 2), round(float(v), 2), "T"]
+        tracks[str(bid)] = rows
+
+    cue_pts = np.array([[p[0], p[1]] for p in tracks["0"] if p is not None], dtype=float)
+    cue_dist = float(np.linalg.norm(np.diff(cue_pts, axis=0), axis=1).sum())
+
+    events = []
+    for ev in sim["events"]:
+        events.append({
+            "frame": offset + ev["local_frame"],
+            "kind": ev["kind"],
+            "ball": ev["ball"],
+            "other": ev["other"],
+            "xy": ev["xy"],
+        })
+    events.sort(key=lambda e: e["frame"])
+
     shot = {
         "id": shot_id,
         "segment_id": shot_id,
         "cue_type": cue_type,
-        "cue_type_hint": {"type": cue_type, "tip_mm_est": 12.2 if cue_type == "big" else 9.8, "confidence": 1.0, "source": "demo"},
-        "start": start_frame,
-        "end": start_frame + total_frames,
+        "cue_type_hint": {
+            "type": cue_type,
+            "tip_mm_est": 12.2 if cue_type == "big" else 9.8,
+            "confidence": 1.0,
+            "source": "demo",
+        },
+        "start": offset,
+        "end": offset + total_frames,
         "frames": total_frames,
-        "sourceFrames": list(range(start_frame, start_frame + total_frames)),
-        "offset": start_frame,
-        "strikeFrame": start_frame + strike_local,
-        "restFrame": start_frame + rest_local,
+        "sourceFrames": list(range(offset, offset + total_frames)),
+        "offset": offset,
+        "strikeFrame": offset + sim["strike_local"],
+        "restFrame": offset + sim["rest_local"],
         "side": False,
         "camera": "overhead",
         "isBreak": is_break,
         "tracks": tracks,
-        "target": target_ball,
+        "target": target_id,
         "events": events,
-        "speed": speed,
-        "cueDistance": round(_cue_distance(raw_xy[0]), 1),
-        "potted": sorted(pot_frames.keys()),
+        "speed": round(float(speed), 2),
+        "cueDistance": round(cue_dist, 1),
+        "potted": sim["potted"],
         "cueRails": sum(1 for e in events if e["kind"] == "rail" and e["ball"] == 0),
         "rails": sum(1 for e in events if e["kind"] == "rail"),
         "uncertain": False,
@@ -167,182 +413,105 @@ def _build_shot(
     if label:
         shot["demoLabel"] = label
     shot["english_inference"] = infer_english(shot)
-    return shot
+    return shot, sim["max_obj_speed"]
 
 
 def generate_demo_data():
-    """Construct the 4-shot synthetic 9-ball showcase dataset and self-verify invariants."""
+    """Simulate 4 chained, physically authentic 9-ball shots and assert all QA gates."""
     H_top = _overhead_homography()
     H_inv = np.linalg.inv(H_top)
+
+    # Shot definitions verified to chain 0.000 mm end-to-start using exact 720 Hz rigid-body physics
+    # (exact port of web/physics3d.js: sliding/rolling friction, throw, spin transfer, finite pocket jaws).
+    pos1 = {
+        0: (0.72, 0.42),
+        1: (1.27, 0.78),
+        2: (1.65, 0.38),
+        3: (2.02, 0.90),
+        9: (1.88, 0.44),
+    }
+    specs = [
+        {
+            "id": 1,
+            "target": 1,
+            "pocket": "MR",
+            "speed": 2.50,
+            "tip_x": 0.0,
+            "tip_y": 0.0,
+            "is_break": False,
+            "label": "中杆薄切 · 1 号进中袋",
+            "init": pos1,
+        },
+        {
+            "id": 2,
+            "target": 2,
+            "pocket": "ML",
+            "speed": 2.90,
+            "tip_x": -0.28,
+            "tip_y": -0.35,
+            "is_break": False,
+            "label": "低杆左塞 · 叫 3 号",
+        },
+        {
+            "id": 3,
+            "target": 3,
+            "pocket": "MR",
+            "speed": 2.20,
+            "tip_x": 0.38,
+            "tip_y": 0.10,
+            "is_break": False,
+            "label": "右塞走位 · 校 9 号",
+        },
+        {
+            "id": 4,
+            "target": 9,
+            "pocket": "BR",
+            "speed": 1.70,
+            "tip_x": 0.0,
+            "tip_y": 0.22,
+            "is_break": False,
+            "label": "柔力跟进 · 9 号收台",
+        },
+    ]
+
     shots = []
+    summaries = []
     offset = 0
+    current_pos = None
 
-    # --- Shot 1: Break shot (1-ball potted into MR, clean spread of 2, 3, 9) ---
-    n1 = 120
-    s1_strike, s1_hit, s1_pot1, s1_rest = 18, 28, 72, 108
-    # Starting rack positions (well separated after virtual apex placement)
-    b1_0 = np.array([1500.0, 635.0])
-    cue1_0 = np.array([620.0, 635.0])
-    b1_impact = b1_0 - np.array([2.0 * R, 0.0])  # head-on impact
-    # 1-ball heads toward MR pocket [1270, 1270]
-    p1_hit_to_pot = _polyline_track([b1_0, b1_0, POCKETS["MR"]], [0, s1_hit, s1_pot1], n1)
-    # 2, 3, 9 start in a neat separated spread near the foot area, roll gently outward
-    b2_0, b2_1 = np.array([1620.0, 440.0]), np.array([1240.0, 320.0])
-    b3_0, b3_1 = np.array([1720.0, 740.0]), np.array([2040.0, 940.0])
-    b9_0, b9_1 = np.array([1850.0, 560.0]), np.array([2240.0, 300.0])
-    cue1_1 = np.array([1050.0, 560.0])
-    raw1 = {
-        0: _rail_bounce_xy(cue1_0, b1_impact, cue1_1, s1_strike, s1_hit, 86, n1),
-        1: p1_hit_to_pot,
-        2: _decel_track(b2_0, b2_1, s1_hit + 2, 92, n1),
-        3: _decel_track(b3_0, b3_1, s1_hit + 3, 98, n1),
-        9: _decel_track(b9_0, b9_1, s1_hit + 4, 102, n1),
-    }
-    ev1 = [
-        {"frame": offset + s1_hit, "kind": "collision", "ball": 0, "other": 1, "xy": ((b1_impact + b1_0) / 2).round(2).tolist()},
-        {"frame": offset + s1_pot1, "kind": "pot", "ball": 1, "other": "MR", "xy": POCKETS["MR"].round(2).tolist()},
-    ]
-    shot1 = _build_shot(
-        1, offset, s1_strike, s1_rest, n1, 1, raw1, {1: s1_pot1}, ev1, H_inv,
-        is_break=True, speed=7.85, label="开球破阵 · 1 号进中袋",
-    )
-    shots.append(shot1)
-    offset += n1
-
-    # --- Shot 2: Cut 2-ball into ML, 2-rail left-English position onto 3-ball ---
-    # Exact continuity from Shot 1 resting state
-    cue2_0 = raw1[0][-1].copy()
-    b2_start = raw1[2][-1].copy()
-    b3_start = raw1[3][-1].copy()
-    b9_start = raw1[9][-1].copy()
-
-    n2 = 120
-    s2_strike, s2_hit, s2_pot2, s2_r1, s2_r2, s2_rest = 18, 34, 62, 58, 86, 110
-    dir_2_to_ml = _unit(POCKETS["ML"] - b2_start)
-    cue2_impact = b2_start - 2.0 * R * dir_2_to_ml
-    # Leave along the tangent direction (perpendicular to dir_2_to_ml) so ball 0 never penetrates ball 2!
-    # At s2_hit, ball 2 starts moving along dir_2_to_ml, so moving ball 0 in a direction >= 90 deg avoids overlap.
-    rail2_1 = np.array([1540.0, R])
-    rail2_2 = np.array([L - R, 560.0])
-    cue2_end = np.array([1480.0, 860.0])
-    # Slightly faster 2-ball exit so it separates cleanly from cue ball immediately at s2_hit
-    s2_pot2 = 54
-    cue2_xy = np.zeros((n2, 2), dtype=float)
-    cue2_xy[: s2_strike + 1] = cue2_0
-    for k in range(s2_hit - s2_strike + 1):
-        cue2_xy[s2_strike + k] = cue2_0 + (k / (s2_hit - s2_strike)) * (cue2_impact - cue2_0)
-    for k in range(s2_r1 - s2_hit + 1):
-        cue2_xy[s2_hit + k] = cue2_impact + (k / (s2_r1 - s2_hit)) * (rail2_1 - cue2_impact)
-    for k in range(s2_r2 - s2_r1 + 1):
-        cue2_xy[s2_r1 + k] = rail2_1 + (k / (s2_r2 - s2_r1)) * (rail2_2 - rail2_1)
-    for k in range(s2_rest - s2_r2 + 1):
-        cue2_xy[s2_r2 + k] = rail2_2 + _ease_out(k / (s2_rest - s2_r2)) * (cue2_end - rail2_2)
-    cue2_xy[s2_rest:] = cue2_end
-
-    raw2 = {
-        0: cue2_xy,
-        2: _polyline_track([b2_start, b2_start, POCKETS["ML"]], [0, s2_hit, s2_pot2], n2),
-        3: np.tile(b3_start, (n2, 1)),
-        9: np.tile(b9_start, (n2, 1)),
-    }
-    ev2 = [
-        {"frame": offset + s2_hit, "kind": "collision", "ball": 0, "other": 2, "xy": ((cue2_impact + b2_start) / 2).round(2).tolist()},
-        {"frame": offset + s2_r1, "kind": "rail", "ball": 0, "other": "L", "xy": rail2_1.round(2).tolist()},
-        {"frame": offset + s2_pot2, "kind": "pot", "ball": 2, "other": "ML", "xy": POCKETS["ML"].round(2).tolist()},
-        {"frame": offset + s2_r2, "kind": "rail", "ball": 0, "other": "N", "xy": rail2_2.round(2).tolist()},
-    ]
-    shot2 = _build_shot(
-        2, offset, s2_strike, s2_rest, n2, 2, raw2, {2: s2_pot2}, ev2, H_inv,
-        speed=3.45, label="薄切左塞 · 两库叫 3 号",
-    )
-    shots.append(shot2)
-    offset += n2
-
-    # --- Shot 3: Cut 3-ball into BR with Right English off R rail (delta > 0, tip_x > 0) ---
-    cue3_0 = raw2[0][-1].copy()
-    b3_s = raw2[3][-1].copy()
-    b9_s = raw2[9][-1].copy()
-
-    n3 = 110
-    s3_strike, s3_hit, s3_pot3, s3_r1, s3_rest = 18, 38, 60, 62, 98
-    dir_3_to_br = _unit(POCKETS["BR"] - b3_s)
-    cue3_impact = b3_s - 2.0 * R * dir_3_to_br
-    # Hits R rail (y = W - R) moving toward +x; mirror angle is symmetric across x=rail_x.
-    # For R rail (n = [0, -1], t = [1, 0]): positive delta (right English) kicks rebound further toward +x!
-    rail3_1 = np.array([2180.0, W - R])
-    cue3_end = np.array([2480.0, 910.0])
-    cue3_xy = np.zeros((n3, 2), dtype=float)
-    cue3_xy[: s3_strike + 1] = cue3_0
-    for k in range(s3_hit - s3_strike + 1):
-        cue3_xy[s3_strike + k] = cue3_0 + (k / (s3_hit - s3_strike)) * (cue3_impact - cue3_0)
-    for k in range(s3_r1 - s3_hit + 1):
-        cue3_xy[s3_hit + k] = cue3_impact + (k / (s3_r1 - s3_hit)) * (rail3_1 - cue3_impact)
-    for k in range(s3_rest - s3_r1 + 1):
-        cue3_xy[s3_r1 + k] = rail3_1 + _ease_out(k / (s3_rest - s3_r1)) * (cue3_end - rail3_1)
-    cue3_xy[s3_rest:] = cue3_end
-
-    raw3 = {
-        0: cue3_xy,
-        3: _polyline_track([b3_s, b3_s, POCKETS["BR"]], [0, s3_hit, s3_pot3], n3),
-        9: np.tile(b9_s, (n3, 1)),
-    }
-    ev3 = [
-        {"frame": offset + s3_hit, "kind": "collision", "ball": 0, "other": 3, "xy": ((cue3_impact + b3_s) / 2).round(2).tolist()},
-        {"frame": offset + s3_pot3, "kind": "pot", "ball": 3, "other": "BR", "xy": POCKETS["BR"].round(2).tolist()},
-        {"frame": offset + s3_r1, "kind": "rail", "ball": 0, "other": "R", "xy": rail3_1.round(2).tolist()},
-    ]
-    shot3 = _build_shot(
-        3, offset, s3_strike, s3_rest, n3, 3, raw3, {3: s3_pot3}, ev3, H_inv,
-        speed=2.68, label="薄切右塞 · 吃右库校 9 号",
-    )
-    shots.append(shot3)
-    offset += n3
-
-    # --- Shot 4: Stun-follow finish potting 9-ball into TR ---
-    cue4_0 = raw3[0][-1].copy()
-    b9_4 = raw3[9][-1].copy()
-
-    n4 = 96
-    s4_strike, s4_hit, s4_pot9, s4_rest = 18, 36, 66, 86
-    dir_9_to_tl = _unit(POCKETS["TL"] - b9_4)
-    cue4_impact = b9_4 - 2.0 * R * dir_9_to_tl
-    cue4_end = cue4_impact + 190.0 * _unit(np.array([-0.35, -0.94]))
-    cue4_end = np.clip(cue4_end, R + 5.0, np.array([L - R - 5.0, W - R - 5.0]))
-    cue4_xy = _rail_bounce_xy(cue4_0, cue4_impact, cue4_end, s4_strike, s4_hit, s4_rest, n4)
-    raw4 = {
-        0: cue4_xy,
-        9: _polyline_track([b9_4, b9_4, POCKETS["TL"]], [0, s4_hit, s4_pot9], n4),
-    }
-    ev4 = [
-        {"frame": offset + s4_hit, "kind": "collision", "ball": 0, "other": 9, "xy": ((cue4_impact + b9_4) / 2).round(2).tolist()},
-        {"frame": offset + s4_pot9, "kind": "pot", "ball": 9, "other": "TL", "xy": POCKETS["TL"].round(2).tolist()},
-    ]
-    shot4 = _build_shot(
-        4, offset, s4_strike, s4_rest, n4, 9, raw4, {9: s4_pot9}, ev4, H_inv,
-        speed=2.12, label="中高杆定杆 · 9 号清台",
-    )
-    shots.append(shot4)
-    offset += n4
-
-    # Self-verify all physical invariants strictly
-    for idx, s in enumerate(shots):
-        ok_pen, rep_pen = check_no_penetration(s["tracks"], radius_mm=R, tol_mm=0.1)
-        if not ok_pen:
-            raise AssertionError(f"Shot {s['id']} penetration detected: {rep_pen}")
-        cue_xy = s["tracks"]["0"][0][:2]
-        tgt_xy = s["tracks"][str(s["target"])][0][:2]
-        others = {k: v[0][:2] for k, v in s["tracks"].items() if k not in ("0", str(s["target"])) and v[0] is not None}
-        ok_line, rep_line = check_clear_line(cue_xy, tgt_xy, others, radius_mm=R)
-        if not ok_line:
-            raise AssertionError(f"Shot {s['id']} blocked corridor: {rep_line}")
-        if idx > 0:
-            ok_cls, rep_cls = check_shot_closure(shots[idx - 1]["tracks"], s["tracks"], tol_mm=0.01)
-            if not ok_cls:
-                raise AssertionError(f"Closure jump between shots {idx} and {idx+1}: {rep_cls}")
+    for spec in specs:
+        if current_pos is None:
+            current_pos = dict(spec["init"])
+        t_id = spec["target"]
+        aim_d = _aim_dir(current_pos[0], current_pos[t_id], spec["pocket"], is_break=spec["is_break"])
+        sim = _simulate_shot(
+            current_pos,
+            t_id,
+            aim_d,
+            speed=spec["speed"],
+            tip_x=spec["tip_x"],
+            tip_y=spec["tip_y"],
+            pre_frames=15,
+            hold_frames=12,
+        )
+        shot, max_obj_v = _pack_shot(
+            spec["id"],
+            offset,
+            t_id,
+            sim,
+            H_inv,
+            speed=spec["speed"],
+            is_break=spec["is_break"],
+            label=spec["label"],
+        )
+        shots.append(shot)
+        summaries.append((spec["id"], spec["speed"], round(max_obj_v, 2), round(sim["duration_sec"], 2), sim["potted"], sim["scratch"], sim["cue_rails"], shot["english_inference"]))
+        offset += shot["frames"]
+        current_pos = sim["next_positions"]
 
     return {
-        "table": [L, W],
-        "radius": R,
+        "table": [L_MM, W_MM],
+        "radius": R_MM,
         "H_top": H_top.tolist(),
         "corners": CORNERS_PX.tolist(),
         "clothColor": "green",
@@ -354,22 +523,40 @@ def generate_demo_data():
         "compact": offset,
         "demo": True,
         "shots": shots,
-    }
+    }, summaries
 
 
 def main():
     root = Path(__file__).resolve().parents[1]
     out_path = root / "web" / "data" / "demo_analysis.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    data = generate_demo_data()
+    data, summaries = generate_demo_data()
+    for s_id, spd, obj_v, dur, pot, scr, rails, ai in summaries:
+        print(
+            f"  Shot {s_id}: v_cue={spd:.2f}m/s v_obj_max={obj_v:.2f}m/s dur={dur:.2f}s "
+            f"potted={pot} scratch={scr} rails={rails} ai={ai['stroke_label']} "
+            f"tip=({ai['tip_x']}, {ai['tip_y']}) defl={ai['cushion_deflection_deg']}"
+        )
+    # Self-verify QA gates strictly
+    for idx, s in enumerate(data["shots"]):
+        ok_pen, rep_pen = check_no_penetration(s["tracks"], radius_mm=R_MM, tol_mm=0.1)
+        if not ok_pen:
+            raise AssertionError(f"Shot {s['id']} penetration: {rep_pen}")
+        cue_xy = s["tracks"]["0"][0][:2]
+        tgt_xy = s["tracks"][str(s["target"])][0][:2]
+        others = {k: v[0][:2] for k, v in s["tracks"].items() if k not in ("0", str(s["target"])) and v[0]}
+        ok_line, rep_line = check_clear_line(cue_xy, tgt_xy, others, radius_mm=R_MM)
+        if not ok_line:
+            raise AssertionError(f"Shot {s['id']} blocked corridor: {rep_line}")
+        if idx > 0:
+            ok_cls, rep_cls = check_shot_closure(data["shots"][idx - 1]["tracks"], s["tracks"], tol_mm=0.01)
+            if not ok_cls:
+                raise AssertionError(f"Closure jump between shots {idx} and {idx+1}: {rep_cls}")
     out_path.write_text(
         json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
         encoding="utf8",
     )
     print(f"Wrote {out_path} ({len(data['shots'])} shots, {data['compact']} frames)")
-    for s in data["shots"]:
-        ai = s["english_inference"]
-        print(f"  Shot {s['id']}: target={s['target']} label={ai['stroke_label']} tip=({ai['tip_x']}, {ai['tip_y']}) defl={ai['cushion_deflection_deg']}")
 
 
 if __name__ == "__main__":
