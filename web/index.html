@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CUE-TRACK-3D · Nirvana 台球开源 3D 台球追踪引擎</title>
+<link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="studio.css"><link rel="stylesheet" href="workbench.css"><script defer src="app.js"></script><script defer src="workbench.js"></script></head>
+<body>
+<header><div class="wrap bar"><div class="brand"><svg width="36" height="36" viewBox="0 0 40 40" fill="currentColor"><circle cx="12" cy="11" r="8"/><circle cx="30" cy="11" r="8"/><circle cx="21" cy="27" r="8"/><path d="M4 33 33 4" stroke="#101311" stroke-width="3"/></svg><b>CUE-TRACK-3D</b></div><div class="event">Nirvana 台球 · 开源 3D 追踪引擎<span>MIT License</span></div>
+<div class="gap"></div><select id="sessionSelect" aria-label="切换分析项目"></select><button id="openWorkbench" class="primary">导入 / 剪辑本地视频</button><button hidden id="editSession">编辑本局</button><button hidden id="jump" class="accent" data-icon="layers">侧机位复原</button><button id="info" data-icon="book">架构说明</button></div></header>
+<main class="wrap">
+<section class="heading"><div class="match"><h1>CUE-TRACK-3D <i>×</i> Nirvana 台球</h1><span>4 杆战术示例</span></div><div class="summary" id="summary"></div></section>
+<section class="panes">
+<article><div class="title"><h2 data-icon="video">追踪视图</h2><span class="muted" id="cam">CV 顶视模拟视图</span><div class="gap"></div><button id="overlay" class="switch" aria-pressed="true">轨迹叠加</button><div class="opts"><button id="layers" title="轨迹选项" aria-expanded="false" aria-label="轨迹选项" data-icon="down"></button><div id="options" hidden><label><input type="checkbox" id="cue" checked>母球轨迹</label><label><input type="checkbox" id="object" checked>彩球轨迹</label><label><input type="checkbox" id="contact" checked>碰撞与吃库</label><label><input type="checkbox" id="pocket" checked>进袋提示</label></div></div><button data-icon="expand" id="expand" title="全屏回放" aria-label="全屏回放"></button></div>
+<div class="screen" id="screen"><video playsinline preload="auto" id="film"></video><canvas width="1920" height="1080" id="ink"></canvas><canvas width="1600" height="900" id="alt" hidden></canvas><span id="load">正在载入演示数据…</span></div>
+<div class="transport"><div class="scrub"><div id="marks"></div><input id="seek" type="range" aria-label="精简视频进度" value="0" min="0" step="1"></div>
+<div class="row"><button id="play" class="play" title="播放 / 暂停 · 空格" aria-label="播放"></button><button id="prev" data-icon="prev" title="上一帧 · ←" aria-label="上一帧"></button><button id="next" data-icon="next" title="下一帧 · →" aria-label="下一帧"></button><div class="timer"><b id="clock">00:00.000</b> / <span id="duration"></span></div><div class="gap"></div>
+<div class="rates"><button>0.25×</button><button>0.5×</button><button class="on">1×</button></div>
+<button id="loop" data-icon="loop" aria-label="单杆循环" aria-pressed="false" title="单杆循环 · L"></button><button id="sound" data-icon="sound" aria-label="静音" title="现场声"></button></div></div>
+<section id="tips" hidden>
+ <div class="cueControls">
+  <div class="tabs" id="cueTypeGroup" role="group" aria-label="球杆类型">
+   <button id="cueBig" data-cue="big" aria-pressed="true" title="美式原木枫木大头杆 Ø12.2mm · 白先角">大头杆 · 枫木</button>
+   <button id="cueSmall" data-cue="small" aria-pressed="false" title="中式/斯诺克白蜡木小头杆 Ø9.8mm · 黄铜先角">小头杆 · 铜箍</button>
+  </div>
+  <button id="applyCueAll" title="仅保存整局球杆类型，保留各杆打点与备注">套用整局</button>
+  <small id="cueHint" role="status"></small>
+ </div>
+ <canvas id="dial" tabindex="0" role="group" aria-label="白球打点盘，方向键微调，Home 回中" width="520" height="520"></canvas>
+ <div class="setting"><h2>白球打点 <small>防滑线 0.65R</small></h2>
+ <strong id="english"></strong><output id="offsets"></output>
+ <div class="buttons"><button id="fill" class="accent">填入 AI 反推打点</button><button id="center">回中杆</button></div>
+ </div>
+ <div class="notes"><input id="shotNote" maxlength="2000" aria-label="本杆备注" placeholder="本杆备注，如：高杆右塞走两库叫 6 号"><div class="buttons"><button id="saveTip" class="primary">保存本杆打点</button><span id="tipBadge" role="status"></span><div class="gap"></div><button id="exportTips">导出整局标注 JSON</button></div></div>
+ <div id="inference"><b id="estimate"></b><span id="reason"></span></div>
+</section></article>
+<article class="analysis"><div class="title"><h2 data-icon="top">球路分析</h2><span class="muted" id="mode">俯视实测</span><div class="gap"></div><div class="tabs" id="views" role="group" aria-label="球台视角"><button id="top2" aria-pressed="true">2D 俯视</button><button id="global3" aria-pressed="false">3D 全局</button><button id="first3" aria-pressed="false">3D 第一视角</button></div><button id="grid" aria-pressed="true" data-icon="grid">标尺</button><button id="route" aria-pressed="true" data-icon="route">全轨迹</button></div>
+<div class="surface"><canvas width="1600" height="900" id="board" aria-label="同步俯视球台"></canvas><div class="legend"><span>母球</span><span id="legendTarget">目标球</span><span>碰撞</span><span>吃库</span><span id="legendSide" hidden>侧视复原</span></div></div>
+<div id="studio" hidden>
+ <div id="stage">
+  <canvas id="arena" tabindex="0" aria-label="3D 球台，拖动调整视角，滚轮缩放，点击白球标点"></canvas>
+  <div id="hud"><b id="sceneName"></b><span id="phase" role="status"></span></div>
+  <div id="traceKey"><span>实测母球</span><span id="objKey">目标球</span><span id="simKey" hidden>推演母球</span></div>
+  <div id="loading" role="status">正在载入本地 3D 球台与灯光…</div>
+ </div>
+ <div class="buttons" id="cameraTools"><span id="hint" class="muted">拖动旋转 · 滚轮缩放</span><div class="gap"></div>
+  <button id="clean3" aria-pressed="false" title="纯净写实模式（隐藏辅助线）">纯净写实模式</button><button id="reset3">重置视角</button><button id="zoom3">拉近看白球打点</button><button id="follow3" aria-pressed="false">跟随母球视角</button>
+ </div>
+ <div id="desk">
+  <div class="buttons">
+   <div class="tabs" id="method" role="group" aria-label="击打模式"><button id="replay3" aria-pressed="true">轨迹还原演示</button><button id="predict3" aria-pressed="false">物理推演对比</button></div>
+   <div class="gap"></div><button id="restart3">重新摆球</button>
+  </div>
+  <div class="buttons power"><label for="power">击球力度</label><input id="power" min=".3" max="12" step=".01"><output for="power" id="speed3"></output>
+  <button id="shoot" disabled>按标点击打 <kbd>F</kbd></button></div>
+  <div id="compare3" aria-live="polite" hidden></div>
+ </div>
+</div>
+<div id="metrics"></div></article></section>
+<section class="compare" hidden id="compare"><b data-icon="layers">侧机位复原</b><span>实线为俯视实测，虚线为侧视复原</span><div class="gap"></div><button id="view">左屏切换为 2D</button><button id="explain" class="accent">复原原理与误差 ↗</button></section>
+<section class="timeline"><div class="row"><h2 data-icon="timeline">逐杆时间轴</h2><span class="muted" id="count"></span><span id="marked"></span><div class="gap"></div><div class="source">原片 <b id="original"></b> <span id="frame"></span></div><button id="back" data-icon="left" title="上一杆" aria-label="上一杆"></button><button id="forward" data-icon="right" title="下一杆" aria-label="下一杆"></button></div>
+<div id="cards"></div></section>
+<section id="detail"></section>
+<footer><span>CUE-TRACK-3D (MIT) · Powered by Nirvana 台球</span><a hidden target="_blank">标定网格 ↗</a><a hidden target="_blank">全局球路图 ↗</a><a href="data/demo_analysis.json" download>下载数据 ↓</a></footer>
+</main>
+<dialog id="workbenchDialog" aria-label="本地视频剪辑工作台">
+ <div class="wbHead"><h2>视频追踪工作台</h2><span id="stepOne">01　选视频与截盘</span><span id="stepTwo">02　剪辑与校台</span><span id="stepThree">03　生成 3D</span><div class="gap"></div><button id="exitW" aria-label="关闭工作台" data-icon="close"></button></div>
+ <div id="importPane" class="wbGrid">
+  <div><div class="wbLine"><h2>原片预览</h2><span class="muted" id="meta"></span></div>
+   <video id="preview" controls preload="metadata" playsinline></video>
+   <div class="wbLine rangeInputs"><button id="setStart">设为起点</button><input id="startTime" value="00:00:00" aria-label="起点"><span>→</span><input id="endTime" value="00:02:00" aria-label="终点"><button id="setEnd">设为终点</button><div class="gap"></div><output id="selection"></output></div>
+  </div>
+  <div class="wbSide"><div class="wbLine"><h2>本地视频</h2><small>input/ 目录</small></div>
+   <div id="sourceList"></div>
+   <div class="wbLine"><input id="localPath" placeholder="本地 MP4 视频的完整路径（支持 Windows / macOS / Linux）"><button id="probe">读取视频</button></div>
+   <div class="fields"><label>比赛名称<input id="matchTitle" maxlength="120"></label><label>局次<input id="rackLabel" value="第 1 局" maxlength="40"></label></div>
+   <div class="wbLine"><h2>截盘上限</h2><div class="gap"></div><select id="limit"><option value="20">默认 20 分钟</option><option value="30">最高 30 分钟</option></select></div>
+   <small>至少截取 5 秒。检测将保留出杆前 5 秒和停球后 1 秒。</small>
+  </div>
+ </div>
+ <div id="editorPane" class="wbGrid" hidden>
+  <div>
+   <div class="wbLine"><h2 id="editTitle">片段预览</h2><div class="gap"></div><output id="clipTime"></output></div>
+   <video id="clipPlayer" controls playsinline></video>
+   <div id="trackBar"></div><div class="wbLine"><small id="keepTime"></small><div class="gap"></div><small>绿色保留　灰色跳过　红色手动删除</small></div>
+   <div class="wbLine tools"><button id="toggleSeg"></button><button id="trimIn">设为入点</button><button id="trimStrike">设为出杆</button><button id="trimOut">设为出点</button><button id="newSeg">＋ 从当前画面新增一杆</button></div>
+   <div class="wbLine rangeInputs"><b>划选删除</b><button id="cutFrom">起点</button><input id="cutLo" aria-label="删除起点" placeholder="00:00:00">—<input id="cutHi" aria-label="删除终点" placeholder="00:00:00"><button id="cutTo">终点</button><button id="cutApply">删除区间</button><button id="undoCut">撤回</button></div>
+  </div>
+  <div class="wbSide"><div class="wbLine"><h2>四角校台</h2><small>拖动圆点对准库边内沿</small><div class="gap"></div><button id="resetCal">重置</button></div>
+   <div id="calibration"><img id="calFrame" alt="俯视标定帧"><svg id="edges"><polygon/></svg></div>
+   <div class="wbLine"><h2>出杆片段</h2><small id="shotTotal"></small><div class="gap"></div><small>点击定位至入点</small></div>
+   <div id="segList"></div>
+  </div>
+ </div>
+ <div class="wbFoot"><button id="deleteSession" hidden>删除本局</button><span id="wbStatus" role="status"></span><progress id="jobBar" max="100" hidden></progress><div class="gap"></div>
+ <button hidden id="saveDraft">保存草稿</button><button id="createClip" class="primary">截取并自动检测出杆</button><button hidden id="analyze" class="primary">保存剪辑并一键识别生成 3D</button></div>
+</dialog>
+<dialog id="dialog"><div class="title"><h2 id="dTitle"></h2><div class="gap"></div><button id="close" data-icon="close" aria-label="关闭"></button></div><div id="body"></div></dialog></body></html>

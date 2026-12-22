@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "match_id": "example_session_001",
+  "title": "Player A vs Player B",
+  "rack_label": "Match 1 Rack 1",
+  "date": "2026.01.01",
+  "fps": 30,
+  "table_mm": [2540.0, 1270.0],
+  "ball_radius_mm": 28.575,
+  "cushion_nose_height_m": 0.0365,
+  "cloth_color": "green",
+  "reference_frames": {
+    "overhead_calib_frames": [500, 590, 700],
+    "duplicate_diff_threshold": 1.2
+  },
+  "overhead_nose_px_order": ["FL", "FR", "NR", "NL", "ML", "MR"],
+  "overhead_nose_px": [
+    [654.0, 270.8],
+    [1266.8, 273.1],
+    [1364.2, 866.75],
+    [549.4, 865.45],
+    [609.1, 525.8],
+    [1308.4, 527.8]
+  ],
+  "side_camera_cuts": [
+    {
+      "shot_id": 5,
+      "start_frame": 5300,
+      "end_frame": 5410,
+      "ref_frame": 5340,
+      "pocket_anchors": ["ML", "FL", "NR"],
+      "ball_anchors": [0, 5, 6, 7, 8, 9]
+    }
+  ],
+  "qa_thresholds": {
+    "nose_reprojection_max_px": 0.5,
+    "moving_ball_rmse_px": 3.5,
+    "min_ball_distance_tol_mm": 0.05,
+    "max_shot_closure_jump_mm": 0.5
+  }
+}

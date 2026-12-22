@@ -1,0 +1,59 @@
+.tabs,.buttons,#hud,#traceKey{display:flex;align-items:center;gap:5px}
+.tabs{background:var(--bg);border-radius:9px;padding:3px;gap:1px}
+.tabs button{min-height:28px;padding:4px 10px;font-weight:600}
+.tabs button[aria-pressed=true]{background:#2d3925}
+.has3{grid-template-columns: minmax(425px,38fr) minmax(0,62fr)}
+.has3 .surface,.has3 #grid,.has3 #route,.has3 #mode,.has3 #metrics{display:none}
+#stage{position:relative;background:radial-gradient(ellipse at 50% 25%,#273348,#080b11 76%);flex:1;min-height:360px;overflow:hidden}
+#arena,#loading{position:absolute;inset:0;width:100%;height:100%}
+#arena,#dial{touch-action:none;cursor:crosshair}
+#arena{cursor:grab}
+#arena:active{cursor:grabbing}
+#loading{background:var(--panel);display:grid;place-items:center;color:var(--muted);padding:20px}
+.has3 .analysis,#studio{display:flex;flex-direction:column}
+#studio{flex:1}
+#hud,#traceKey{position:absolute;pointer-events:none;font-size:12px;gap:12px;background:#090e16df;padding:6px 11px;border-radius:6px}
+#hud{top:12px;left:14px}#phase{color:var(--a)}
+#traceKey{bottom:12px;right:14px}
+#traceKey span:before{content:"";display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:6px;background:var(--key,white)}
+#traceKey #simKey{--key:#68f4ff}
+#cameraTools,#desk,#tips{border-top:1px solid var(--line)}
+#cameraTools{padding:6px 14px;flex-wrap:wrap}
+#cameraTools button,#center,#restart3{border-color:#39424e}
+#desk{padding:14px 20px 16px;background:#12161c}
+.power{margin-top:13px;gap:14px}
+#power{min-width:50px;flex:1;accent-color:var(--a);cursor:pointer}
+#speed3{font:600 15px Consolas;color:var(--a);min-width:76px}
+#shoot{background:var(--a);color:#12200a;font-size:15px;font-weight:bold;padding:10px 24px}
+#shoot:hover{background:#d2ff84;color:#12200a}
+kbd{font:13px Consolas;border:1px solid #669134;padding:0 5px;border-radius:4px}
+#tips{display:grid;grid-template-columns:40% 1fr;padding:14px 18px;align-items:center;gap:12px}
+.cueControls{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:5px 9px}
+#cueTypeGroup button,#applyCueAll{font-size:12px;padding:4px 8px;white-space:nowrap}
+#applyCueAll{border-color:var(--line);min-height:30px}
+#cueHint{color:var(--muted);font-size:12px}
+@media(max-width:390px){#cueTypeGroup button,#applyCueAll{padding-inline:5px}}
+#dial{width:100%;max-width:219px;justify-self:center}
+#dial:focus-visible,#arena:focus-visible{outline:2px solid var(--a);outline-offset:-2px}
+.setting h2{justify-content:space-between;flex-wrap:wrap}
+.setting strong{display:block;font-size:18px;color:var(--a);margin:12px 0 3px}
+.setting output{font-size:13px;color:#dee6ee}
+.setting .buttons{margin-top:16px;flex-wrap:wrap}
+#fill,#center{padding:6px 9px}
+#inference{grid-column:1/-1;line-height:1.7;font-size:13px;color:#b3bfce;border-top:1px solid var(--line);padding:10px 0 1px}
+#estimate{display:block;color:var(--cyan)}
+#compare3{display:flex;gap:10px 24px;flex-wrap:wrap;border-top:1px solid var(--line);margin-top:12px;padding-top:12px;font-size:13px;color:#c4cfdf}
+#compare3 b{margin-left:7px;color:var(--cyan)}
+@media(max-width:1400px){.analysis .title{flex-wrap:wrap;padding-block:6px}.analysis #mode{display:none}.has3 .timer span{display:none}.has3 .timer{font-size:0}.has3 .timer b{font-size:12px}.has3 .rates button{padding:4px}.has3 .transport{padding-inline:10px}}
+@media(max-width:1160px){.tabs button{padding-inline:6px;font-size:12px}#hint{display:none}.analysis .title button svg{display:none}.analysis .title{gap:2px}.has3 .row{gap:1px}.has3 #cam{display:none}.power{gap:7px}#shoot{padding:8px 12px}}
+@media(max-width:960px){.has3{grid-template-columns:minmax(0,1fr)}.has3>article:first-child{display:contents}.has3>article:first-child>.title,.has3 .transport,#tips{background:var(--panel)}.has3{row-gap:0}.has3 .analysis{margin-top:12px}#tips{grid-row:5}#stage{min-height:clamp(260px,57vw,455px)}#tips{grid-template-columns:36% 1fr}}
+@media(max-width:600px){.analysis .title{justify-content:space-between;gap:4px}.analysis .title .gap{display:none}#views{order:-1;width:100%}#views button{flex:1}.analysis h2{margin-right:auto}.has3 .analysis .title h2,#hint,kbd{display:none}#desk,#tips{padding:10px}#cameraTools{padding:5px 7px;gap:3px}#cameraTools button,#restart3{font-size:11px;padding:4px}#cameraTools .gap{display:none}.power,.buttons{flex-wrap:wrap}#shoot{flex:auto}.setting .buttons{margin-top:6px}.setting strong{margin:4px 0}.setting h2,.setting strong{font-size:14px}#fill,#center{font-size:12px;padding:4px}#hud,#traceKey{font-size:11px;padding:4px 7px}#hud{top:4px;left:4px}#traceKey{bottom:4px;right:4px}}
+@media(max-width:390px){.bar .event{display:none}.transport .row button{padding:2px}.transport .row{gap:1px}.transport .rates button{padding-inline:3px}.summary{flex-wrap:wrap}.compare{flex-wrap:wrap}.heading .match{gap:4px}.match h1{font-size:20px}.title{padding-inline:6px}.title button{padding-inline:4px}.bar{gap:2px}.legend{gap:5px}#cameraTools button{padding-inline:3px}}
+
+.has3 .transport .row{gap:4px}
+.has3 .transport .row button{padding:4px}
+.has3 .transport{padding-inline:12px}
+.has3 .timer span{display:none}
+.has3 .timer{font-size:0}
+.has3 .timer b{font-size:13px}
+@media(max-width:500px){.has3 .transport .row{gap:1px}.has3 .transport .row button{padding-inline:2px}.has3 .transport{padding-inline:5px}.has3 .timer b{font-size:11px}}

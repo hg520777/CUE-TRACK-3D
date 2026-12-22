@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cue-track-3d"
+version = "0.1.0"
+description = "Open-source deterministic overhead billiards tracking engine, forensic 3D PnP calibration toolkit, and interactive Three.js 3D workbench by Nirvana 台球."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [{name = "Nirvana 台球 (hg520777)"}]
+keywords = ["billiards", "pool", "computer-vision", "tracking", "threejs", "3d", "pnp"]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "opencv-python>=4.8",
+]
+
+[project.scripts]
+cue-track-3d = "cue_track.serve:main"
+
+[project.urls]
+Repository = "https://github.com/hg520777/CUE-TRACK-3D"
+
+[tool.setuptools.packages.find]
+include = ["cue_track*"]
