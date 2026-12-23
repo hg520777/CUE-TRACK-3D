@@ -526,14 +526,342 @@ def generate_demo_data():
     }, summaries
 
 
+def _make_table_geom(l_m, w_m, r_m):
+    pockets = [
+        ("TL", (0.0, 0.0)),
+        ("ML", (l_m * 0.5, 0.0)),
+        ("BL", (l_m, 0.0)),
+        ("TR", (0.0, w_m)),
+        ("MR", (l_m * 0.5, w_m)),
+        ("BR", (l_m, w_m)),
+    ]
+    jaw = 0.066 * (r_m / R_M)
+    rails = []
+    for y in (0.0, w_m):
+        rails.append((jaw, y, l_m * 0.5 - jaw, y))
+        rails.append((l_m * 0.5 + jaw, y, l_m - jaw, y))
+    for x in (0.0, l_m):
+        rails.append((x, jaw, x, w_m - jaw))
+    return pockets, dict(pockets), rails
+
+
+def _sim_mode_shot(init_pos_m, target_id, aim_dir, speed, tip_x, tip_y, l_m, w_m, r_m, pre_frames=12, hold_frames=10):
+    pockets, pocket_map, rails = _make_table_geom(l_m, w_m, r_m)
+    jaw_mid = 0.048 * (r_m / R_M)
+    jaw_corner = 0.052 * (r_m / R_M)
+
+    def _cloth(b, dt):
+        sx = b["vx"] - b["wy"] * r_m
+        sy = b["vy"] + b["wx"] * r_m
+        slip = math.hypot(sx, sy)
+        if slip > 1e-6:
+            k = min(2.0 / 7.0, 0.205 * 9.81 * dt / slip)
+            b["vx"] -= sx * k
+            b["vy"] -= sy * k
+            b["wx"] -= 2.5 * sy * k / r_m
+            b["wy"] += 2.5 * sx * k / r_m
+        else:
+            spd = math.hypot(b["vx"], b["vy"]) or 1e-12
+            k = max(0.0, 1.0 - 0.018 * 9.81 * dt / spd)
+            b["vx"] *= k
+            b["vy"] *= k
+            b["wx"] = -b["vy"] / r_m
+            b["wy"] = b["vx"] / r_m
+        b["wz"] = _loss(b["wz"], 10.0 * dt)
+
+    def _col(a, b):
+        x, y = b["x"] - a["x"], b["y"] - a["y"]
+        d = math.hypot(x, y)
+        if d >= 2.0 * r_m or not d:
+            return False
+        nx, ny = x / d, y / d
+        dep = (2.0 * r_m - d) * 0.5
+        a["x"] -= nx * dep
+        a["y"] -= ny * dep
+        b["x"] += nx * dep
+        b["y"] += ny * dep
+        vx, vy = a["vx"] - b["vx"], a["vy"] - b["vy"]
+        vn = vx * nx + vy * ny
+        if vn <= 0.0:
+            return False
+        j = 0.5 * (1.0 + 0.956) * vn
+        slip = vy * nx - vx * ny + r_m * (a["wz"] + b["wz"])
+        t = _clamp(slip / 7.0, 0.042 * j)
+        ix, iy = j * nx - t * ny, j * ny + t * nx
+        a["vx"] -= ix
+        a["vy"] -= iy
+        b["vx"] += ix
+        b["vy"] += iy
+        a["wz"] -= 2.5 * t / r_m
+        b["wz"] -= 2.5 * t / r_m
+        vz = r_m * ((a["wx"] + b["wx"]) * ny - (a["wy"] + b["wy"]) * nx)
+        tq = 2.5 * _clamp(vz / 5.0, math.sqrt(max(0.0, (0.042 * j) ** 2 - t * t))) / r_m
+        for o in (a, b):
+            o["wx"] -= tq * ny
+            o["wy"] += tq * nx
+        return True
+
+    def _bnd(b, f_idx, evs):
+        if r_m < b["x"] < l_m - r_m and r_m < b["y"] < w_m - r_m:
+            return
+        for code, (px, py) in pockets:
+            lim = jaw_mid if abs(px - l_m * 0.5) < 1e-6 else jaw_corner
+            if math.hypot(b["x"] - px, b["y"] - py) < lim:
+                b["down"] = True
+                b["pocket"] = code
+                b["x"], b["y"] = px, py
+                evs.append({"rel_frame": f_idx, "kind": "pot", "ball": b["id"], "other": code, "xy": [round(px * 1000, 2), round(py * 1000, 2)]})
+                return
+        for rx0, ry0, rx1, ry1 in rails:
+            cx = max(rx0, min(rx1, b["x"]))
+            cy = max(ry0, min(ry1, b["y"]))
+            dx, dy = b["x"] - cx, b["y"] - cy
+            d = math.hypot(dx, dy)
+            if 0.0 < d < r_m:
+                nx, ny = dx / d, dy / d
+                b["x"] += nx * (r_m - d)
+                b["y"] += ny * (r_m - d)
+                vn = b["vx"] * nx + b["vy"] * ny
+                if vn < 0.0:
+                    j = -1.81 * vn
+                    t = _clamp(-(b["vy"] * nx - b["vx"] * ny - r_m * b["wz"]) * 2.0 / 7.0, 0.17 * j)
+                    b["vx"] += nx * j - ny * t
+                    b["vy"] += ny * j + nx * t
+                    b["wz"] -= 2.5 * t / r_m
+                    b["rails"] += 1
+                    evs.append({"rel_frame": f_idx, "kind": "rail", "ball": b["id"], "other": _rail_code(nx, ny), "xy": [round(b["x"] * 1000, 2), round(b["y"] * 1000, 2)]})
+
+    ids = sorted(init_pos_m)
+    balls = [_body(bid, init_pos_m[bid]) for bid in ids]
+    cue = balls[0]
+    cue["vx"] = aim_dir[0] * speed
+    cue["vy"] = aim_dir[1] * speed
+    k_spin = 2.5 * speed / r_m
+    cue["wx"], cue["wy"], cue["wz"] = (-aim_dir[1] * tip_y * k_spin, aim_dir[0] * tip_y * k_spin, tip_x * k_spin)
+
+    samples = {bid: [] for bid in ids}
+    raw_events = []
+    # Pre-strike hold
+    for _ in range(pre_frames):
+        for b in balls:
+            samples[b["id"]].append((b["x"], b["y"], False))
+
+    struck = False
+    max_obj_v = 0.0
+    for step in range(1, HZ * SUB * 12 + 1):
+        f_idx = pre_frames + step // SAMPLE_EVERY
+        for b in balls:
+            if b["down"]:
+                continue
+            if b is cue and not struck and not cue["rails"]:
+                a = 0.00012 * b["wz"] * DT
+                b["vx"], b["vy"] = b["vx"] + a * b["vy"], b["vy"] - a * b["vx"]
+            _cloth(b, DT)
+            b["x"] += DT * b["vx"]
+            b["y"] += DT * b["vy"]
+            _bnd(b, f_idx, raw_events)
+        for i in range(len(balls)):
+            for j in range(i + 1, len(balls)):
+                a, b = balls[i], balls[j]
+                if not a["down"] and not b["down"] and _col(a, b):
+                    if i == 0:
+                        struck = True
+                    mx, my = (a["x"] + b["x"]) * 500.0, (a["y"] + b["y"]) * 500.0
+                    raw_events.append({"rel_frame": f_idx, "kind": "collision", "ball": a["id"], "other": b["id"], "xy": [round(mx, 2), round(my, 2)]})
+                    if b["id"] == target_id:
+                        max_obj_v = max(max_obj_v, math.hypot(b["vx"], b["vy"]))
+        if step % SAMPLE_EVERY == 0:
+            for b in balls:
+                samples[b["id"]].append((b["x"], b["y"], b["down"]))
+            if all(b["down"] or (math.hypot(b["vx"], b["vy"]) < 0.004 and math.hypot(b["wx"], b["wy"]) * r_m < 0.004) for b in balls):
+                break
+
+    rest_rel = len(samples[0]) - 1
+    for _ in range(hold_frames):
+        for b in balls:
+            samples[b["id"]].append((b["x"], b["y"], b["down"]))
+
+    next_pos = {b["id"]: (b["x"], b["y"]) for b in balls if not b["down"]}
+    potted = [b["id"] for b in balls if b["down"]]
+    return {
+        "samples": samples,
+        "events": raw_events,
+        "pre_frames": pre_frames,
+        "rest_rel": rest_rel,
+        "frames": len(samples[0]),
+        "next_positions": next_pos,
+        "potted": potted,
+        "cue_rails": cue["rails"],
+        "max_obj_v": max_obj_v,
+    }
+
+
+def _pack_mode_shot(shot_id, offset, target_id, sim, H_inv, speed, label):
+    tracks = {}
+    cue_dist = 0.0
+    for bid, seq in sim["samples"].items():
+        pts_mm = np.array([[x * 1000.0, y * 1000.0] for x, y, _ in seq], dtype=float)
+        uv = project_points_2d(pts_mm, H_inv)
+        trk = []
+        for idx, ((x, y, down), (u, v)) in enumerate(zip(seq, uv)):
+            if down:
+                trk.append(None)
+            else:
+                trk.append([round(x * 1000.0, 2), round(y * 1000.0, 2), round(float(u), 2), round(float(v), 2), "T"])
+                if bid == 0 and idx > 0 and not seq[idx - 1][2]:
+                    cue_dist += math.hypot(x - seq[idx - 1][0], y - seq[idx - 1][1]) * 1000.0
+        tracks[str(bid)] = trk
+
+    events = []
+    seen = set()
+    for e in sim["events"]:
+        key = (e["kind"], e["ball"], e["other"], e["rel_frame"] // 2)
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append({"frame": offset + e["rel_frame"], "kind": e["kind"], "ball": e["ball"], "other": e["other"], "xy": e["xy"]})
+    events.sort(key=lambda e: e["frame"])
+    shot = {
+        "id": shot_id,
+        "segment_id": shot_id,
+        "start": offset,
+        "end": offset + sim["frames"],
+        "frames": sim["frames"],
+        "sourceFrames": list(range(offset, offset + sim["frames"])),
+        "offset": offset,
+        "strikeFrame": offset + sim["pre_frames"],
+        "restFrame": offset + sim["rest_rel"],
+        "side": False,
+        "camera": "overhead",
+        "isBreak": False,
+        "demoLabel": label,
+        "tracks": tracks,
+        "target": target_id,
+        "events": events,
+        "speed": round(speed, 2),
+        "cueDistance": round(cue_dist, 1),
+        "potted": sim["potted"],
+        "cueRails": sim["cue_rails"],
+        "rails": sum(1 for e in events if e["kind"] == "rail"),
+        "uncertain": False,
+    }
+    try:
+        shot["english_inference"] = infer_english(shot)
+    except Exception:
+        shot["english_inference"] = dict(tip_x=0.0, tip_y=0.0, confidence=0.0, stroke_label="中杆", reasoning="演示样本")
+    return shot
+
+
+def _build_mode_demo(mode_id, l_mm, w_mm, r_mm, default_cue, init_pos_m, shot_specs):
+    l_m, w_m, r_m = l_mm / 1000.0, w_mm / 1000.0, r_mm / 1000.0
+    _, pocket_map, _ = _make_table_geom(l_m, w_m, r_m)
+    board = np.float32([[0, 0], [0, w_mm], [l_mm, w_mm], [l_mm, 0]])
+    H_top = cv.getPerspectiveTransform(np.float32(CORNERS_PX), board)
+    H_top = H_top / np.cbrt(np.linalg.det(H_top))
+    H_inv = np.linalg.inv(H_top)
+
+    def _aim(c_xy, t_xy, p_code):
+        px, py = pocket_map[p_code]
+        dx, dy = px - t_xy[0], py - t_xy[1]
+        dn = math.hypot(dx, dy) or 1.0
+        gx, gy = t_xy[0] - 2.0 * r_m * dx / dn, t_xy[1] - 2.0 * r_m * dy / dn
+        return _unit2((gx - c_xy[0], gy - c_xy[1]))
+
+    shots = []
+    offset = 0
+    cur = dict(init_pos_m)
+    for sid, target_id, p_code, speed, tx, ty, label in shot_specs:
+        d_vec = _aim(cur[0], cur[target_id], p_code)
+        sim = _sim_mode_shot(cur, target_id, d_vec, speed, tx, ty, l_m, w_m, r_m)
+        sh = _pack_mode_shot(sid, offset, target_id, sim, H_inv, speed, label)
+        shots.append(sh)
+        offset += sh["frames"]
+        cur = sim["next_positions"]
+
+    # Strict QA checks
+    for i, s in enumerate(shots):
+        ok_p, rep_p = check_no_penetration(s["tracks"], radius_mm=r_mm, tol_mm=0.15)
+        if not ok_p:
+            raise AssertionError(f"{mode_id} shot {s['id']} penetration: {rep_p}")
+        if i > 0:
+            ok_c, rep_c = check_shot_closure(shots[i - 1]["tracks"], s["tracks"], tol_mm=0.05)
+            if not ok_c:
+                raise AssertionError(f"{mode_id} closure {i}->{i+1}: {rep_c}")
+
+    return {
+        "gameMode": mode_id,
+        "defaultCue": default_cue,
+        "table": [l_mm, w_mm],
+        "radius": r_mm,
+        "H_top": H_top.tolist(),
+        "corners": CORNERS_PX.tolist(),
+        "clothColor": "green",
+        "clip_start_sec": 0,
+        "fps": FPS,
+        "width": 1920,
+        "height": 1080,
+        "total": offset,
+        "compact": offset,
+        "demo": True,
+        "shots": shots,
+    }
+
+
+def generate_8ball_demo(out_path):
+    init_pos = {
+        0: (0.90, 0.62),
+        1: (0.50, 1.02),
+        3: (0.55, 0.25),
+        6: (2.22, 0.28),
+        8: (2.15, 0.96),
+        10: (1.27, 0.96),
+        11: (1.76, 0.96),
+        13: (1.92, 0.22),
+    }
+    specs = [
+        (1, 10, "MR", 1.90, 0.0, -0.18, "花色 10 号 · 进中袋"),
+        (2, 11, "BR", 2.00, -0.15, 0.12, "花色 11 号 · 两库走黑八"),
+        (3, 8, "BR", 1.80, 0.0, 0.10, "黑八决胜 · 稳进底袋"),
+    ]
+    data = _build_mode_demo("8ball", 2540.0, 1270.0, 28.575, "small", init_pos, specs)
+    out_path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")), encoding="utf8")
+    return data
+
+
+def generate_snooker_demo(out_path):
+    # Full 12-foot snooker table (3569 x 1778 mm, R = 26.25 mm)
+    init_pos = {
+        0: (1.30, 0.95),
+        101: (1.7845, 1.38),
+        102: (3.06, 1.25),
+        103: (3.12, 0.55),
+        104: (2.52, 0.42),
+        202: (0.737, 1.18),   # yellow
+        203: (0.737, 0.598),  # green
+        204: (0.737, 0.889),  # brown
+        205: (2.05, 0.62),    # blue
+        206: (2.677, 0.889),  # pink
+        207: (3.245, 0.889),  # black
+    }
+    specs = [
+        (1, 101, "MR", 2.10, 0.0, -0.12, "红球中袋 · 控球叫蓝"),
+        (2, 205, "ML", 1.60, 0.0, 0.20, "蓝球过渡 · 衔接长台"),
+        (3, 103, "BL", 2.20, 0.0, 0.05, "长台红球 · 贴进底袋"),
+    ]
+    data = _build_mode_demo("snooker", 3569.0, 1778.0, 26.25, "small", init_pos, specs)
+    out_path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")), encoding="utf8")
+    return data
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
-    out_path = root / "web" / "data" / "demo_analysis.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = root / "web" / "data"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "demo_analysis.json"
     data, summaries = generate_demo_data()
     for s_id, spd, obj_v, dur, pot, scr, rails, ai in summaries:
         print(
-            f"  Shot {s_id}: v_cue={spd:.2f}m/s v_obj_max={obj_v:.2f}m/s dur={dur:.2f}s "
+            f"  [9ball] Shot {s_id}: v_cue={spd:.2f}m/s v_obj_max={obj_v:.2f}m/s dur={dur:.2f}s "
             f"potted={pot} scratch={scr} rails={rails} ai={ai['stroke_label']} "
             f"tip=({ai['tip_x']}, {ai['tip_y']}) defl={ai['cushion_deflection_deg']}"
         )
@@ -557,6 +885,14 @@ def main():
         encoding="utf8",
     )
     print(f"Wrote {out_path} ({len(data['shots'])} shots, {data['compact']} frames)")
+
+    out_8 = out_dir / "demo_8ball_analysis.json"
+    d8 = generate_8ball_demo(out_8)
+    print(f"Wrote {out_8} ({len(d8['shots'])} shots, {d8['compact']} frames, potted={[s['potted'] for s in d8['shots']]})")
+
+    out_snk = out_dir / "demo_snooker_analysis.json"
+    ds = generate_snooker_demo(out_snk)
+    print(f"Wrote {out_snk} ({len(ds['shots'])} shots, {ds['compact']} frames, potted={[s['potted'] for s in ds['shots']]})")
 
 
 if __name__ == "__main__":

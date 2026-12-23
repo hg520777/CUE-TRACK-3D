@@ -20,7 +20,7 @@ Open-sourced by **Nirvana Billiards (`Nirvana 台球`)** under the **MIT License
 2. **Forensic Math Probes + AI Agent Workflow (`cue_track/forensic/` + `docs/AGENT_FORENSIC_PLAYBOOK.md`)**
    - For tough broadcast footage (side-camera cuts, referee occlusions, 25→30 fps telecine duplicates), pair our reusable 3D cushion-nose PnP (`H_NOSE = 36.5 mm`), sub-pixel radial gradient fitter, IRLS smoother, and hard QA gates with your AI coding assistant (Codex, Claude Code, Antigravity, or Cursor).
 
-## Quick Start
+## Quick Start (3 Steps)
 
 ```bash
 git clone https://github.com/hg520777/CUE-TRACK-3D.git
@@ -29,9 +29,17 @@ pip install -r requirements.txt
 python run.py
 ```
 
-Open `http://127.0.0.1:8765/` to immediately explore the built-in **4-shot synthetic 9-ball 3D interactive demo** (zero copyrighted match video required) paired with a live CV tracking debug canvas.
+Open `http://127.0.0.1:8765/` and switch between **three built-in 720 Hz rigid-body demos** from the top dropdown:
+- **9-Ball** (`2540 × 1270 mm`, 4 shots)
+- **Chinese / American 8-Ball** (`2540 × 1270 mm`, solids/stripes/8-ball, 3 shots)
+- **Snooker (12 ft)** (`3569 × 1778 mm`, `R = 26.25 mm`, 15 reds + 6 colors, 3 shots)
 
-To analyze your own overhead `.mp4` clip, drop it into `input/` (or enter any local file path) and click **Import / Edit Local Video** in the top bar.
+### Importing Your Own Videos
+1. Click **Import / Edit Local Video**, or **drag & drop any video directly onto the browser window**.
+   - Supported containers: `MP4 / MOV / MKV / WebM / AVI / M4V / TS / FLV` (streamed locally to `input/`, up to `8 GB`).
+   - Non-live containers (`.mkv/.avi/.ts/.flv`) are automatically transcoded by FFmpeg during clipping.
+2. Select **Game Mode** (`9ball` / `8ball` / `snooker`) and **Cloth Color** (`auto` / `green` / `blue` / `gray`). Both horizontal wide overhead and vertical TV overhead tables are supported automatically, and silent/BGM clips fall back to visual-motion shot detection.
+3. Drag the 4 corner handles onto the inner cushion rails and click **Save & Generate 3D**.
 
 ## Open-Core Scope
 

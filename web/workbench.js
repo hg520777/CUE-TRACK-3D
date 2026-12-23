@@ -1,7 +1,9 @@
 'use strict';
-let sessions=[],current,notes,draft,selected,sourceInfo,job,loadId=0;
+let sessions=[],current,notes,draft,selected,sourceInfo,job,loadId=0,healthInfo=null;
 const dialogW=$('workbenchDialog'),preview=$('preview'),clip=$('clipPlayer');
 const api=id=>'/api/sessions/'+id;
+const BUILTIN_IDS=new Set(['demo','demo_8ball','demo_snooker']);
+
 async function request(url,method='GET',body){
  const res=await fetch(url,{method,...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
  const data=await res.json();
@@ -30,7 +32,7 @@ async function openSession(m,global=false){
   $('sessionSelect').value=current?.id||'demo';
   return edit(m);
  }
- const id=++loadId,built=m.id==='demo';
+ const id=++loadId,built=BUILTIN_IDS.has(m.id);
  pauseMedia();
  $('load').hidden=false;$('load').textContent='正在载入本地视频…';
  const [data,annotations,blob]=await Promise.all([request(m.dataUrl),request(m.annotationsUrl),
@@ -39,7 +41,7 @@ async function openSession(m,global=false){
  ready=false;studio3?.hide();current=m;notes=annotations;data.sourceSession=!built;
  demoMode=!m.videoUrl;demoPlaying=false;demoLastTs=null;
  for(const a of data.shots)a.manual=notes.shots[a.id];
- $('sessionSelect').value=m.id;$('jump').hidden=!built;$('editSession').hidden=built;
+ $('sessionSelect').value=m.id;$('jump').hidden=m.id!=='demo';$('editSession').hidden=built;
  const title=document.querySelector('h1'),parts=m.title.split(/\s+vs\s+/i);
  title.textContent=m.title;
  if(parts.length===2){
@@ -79,7 +81,7 @@ function guard(fn){
  return async(...args)=>{
   try{await fn(...args)}catch(e){
    if(dialogW.open)status(e.message,true);
-   else if(!current){$('load').hidden=false;$('load').textContent='载入失败，请使用根目录启动脚本'}
+   else if(!current){$('load').hidden=false;$('load').textContent='载入失败，请使用 python run.py 启动'}
    else alert(e.message);
   }
  };
@@ -136,10 +138,12 @@ for(const [btn,input] of [['setStart','startTime'],['setEnd','endTime']]){
 }
 function pick(m){
  sourceInfo=m;
+ const playable=m.browser_playable!==false;
+ $('formatHint').hidden=playable;
  preview.src='/api/video-stream?path='+encodeURIComponent(m.path);
  $('startTime').value=clock(0);$('endTime').value=clock(Math.min(120,Math.floor(m.duration_sec)));
- $('matchTitle').value=(m.filename.split('_').find(p=>/vs/i.test(p))||m.filename.replace(/\.mp4$/i,'')).replace(/\s*vs\s*/i,' vs ');
- $('meta').textContent=m.width+' × '+m.height+'　'+m.fps.toFixed(1)+' fps　 /　'+clock(m.duration_sec);
+ $('matchTitle').value=(m.filename.split('_').find(p=>/vs/i.test(p))||m.filename.replace(/\.[^.]+$/i,'')).replace(/\s*vs\s*/i,' vs ');
+ $('meta').textContent=m.width+' × '+m.height+'　'+m.fps.toFixed(1)+' fps　 /　'+clock(m.duration_sec)+(m.audio?'':'　(静音)');
  for(const b of $('sourceList').children)b.classList.toggle('chosen',b.title===m.path);
  checkRange();status();
 }
@@ -157,18 +161,88 @@ function pane(editor){
  if(!dialogW.open)dialogW.showModal();
  status();
 }
-$('exitW').onclick=()=>dialogW.close();
-dialogW.onclose=()=>{preview.pause();clip.pause()};
-$('openWorkbench').onclick=guard(async()=>{
+async function checkHealth(){
+ try{
+  healthInfo=await request('/api/health');
+  $('ffmpegWarn').hidden=!!healthInfo.ok;
+ }catch{
+  $('ffmpegWarn').hidden=true;
+ }
+}
+async function openImportModal(){
  if(job){dialogW.showModal();return}
  pane(false);$('createClip').disabled=true;
- if(!sourceInfo){
-  status('正在读取视频信息…');
-  const list=await request('/api/sources');
-  $('sourceList').replaceChildren(...list.map(sourceRow));
-  if(list.length)pick(list[0]);else status('可将 MP4 放入 input/ 目录，或在下方输入本地 MP4 完整路径');
- }else checkRange();
+ await checkHealth();
+ const list=await request('/api/sources');
+ $('sourceList').replaceChildren(...list.map(sourceRow));
+ if(list.length&&!sourceInfo)pick(list[0]);
+ else if(!list.length)status('直接拖拽视频到上方虚线框，或点击选择本地视频文件');
+ else checkRange();
+}
+$('exitW').onclick=()=>dialogW.close();
+dialogW.onclose=()=>{preview.pause();clip.pause()};
+$('openWorkbench').onclick=guard(openImportModal);
+$('onboardImport').onclick=guard(openImportModal);
+$('onboardClose').onclick=()=>{$('onboardingBar').hidden=true;localStorage.setItem('ct3d_hide_onboard','1')};
+if(localStorage.getItem('ct3d_hide_onboard')==='1')$('onboardingBar').hidden=true;
+
+function uploadFile(file){
+ if(!file)return;
+ return new Promise((resolve,reject)=>{
+  const wrap=$('uploadBarWrap'),bar=$('uploadBar'),lbl=$('uploadLabel');
+  wrap.hidden=false;bar.value=0;lbl.textContent='正在上传 '+file.name+'… 0%';
+  status('正在将视频写入本机 input/ 目录…');
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/sources/upload?filename='+encodeURIComponent(file.name));
+  xhr.upload.onprogress=e=>{
+   if(e.lengthComputable){
+    const pct=Math.min(100,Math.round(e.loaded/e.total*100));
+    bar.value=pct;
+    lbl.textContent='正在上传 '+file.name+'… '+pct+'%';
+   }
+  };
+  xhr.onload=()=>{
+   wrap.hidden=true;
+   let data={};
+   try{data=JSON.parse(xhr.responseText||'{}')}catch{}
+   if(xhr.status>=200&&xhr.status<300){
+    if(![...$('sourceList').children].some(b=>b.title===data.path))$('sourceList').prepend(sourceRow(data));
+    pick(data);
+    status('已载入 '+data.filename+'，请确认球类模式后点击「截取并自动检测出杆」');
+    resolve(data);
+   }else{
+    reject(Error(data.error||'上传失败（HTTP '+xhr.status+'）'));
+   }
+  };
+  xhr.onerror=()=>{wrap.hidden=true;reject(Error('上传网络中断，请重试'))};
+  xhr.send(file);
+ });
+}
+
+const dropZone=$('dropZone'),filePicker=$('filePicker');
+dropZone.onclick=()=>filePicker.click();
+dropZone.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();filePicker.click()}};
+filePicker.onchange=guard(async()=>{
+ const f=filePicker.files?.[0];
+ filePicker.value='';
+ if(f)await uploadFile(f);
 });
+for(const ev of ['dragenter','dragover']){
+ dropZone.addEventListener(ev,e=>{e.preventDefault();dropZone.classList.add('dragover')});
+ window.addEventListener(ev,e=>{if(e.dataTransfer?.types?.includes('Files'))e.preventDefault()});
+}
+for(const ev of ['dragleave','drop']){
+ dropZone.addEventListener(ev,()=>dropZone.classList.remove('dragover'));
+}
+window.addEventListener('drop',guard(async e=>{
+ if(!e.dataTransfer?.files?.length)return;
+ e.preventDefault();
+ const f=e.dataTransfer.files[0];
+ if(!dialogW.open)await openImportModal();
+ else if(!$('importPane').hidden===false)pane(false);
+ await uploadFile(f);
+}));
+
 $('probe').onclick=guard(async()=>{
  const m=await request('/api/sources/probe','POST',{path:$('localPath').value.trim().replace(/^"|"$/g,'')});
  if(![...$('sourceList').children].some(b=>b.title===m.path))$('sourceList').prepend(sourceRow(m));
@@ -204,8 +278,13 @@ $('createClip').onclick=guard(()=>{
  if(!checkRange())return;
  preview.pause();
  const [start_sec,end_sec]=selection();
- return run(()=>request('/api/sessions/clip','POST',{source_path:sourceInfo.path,start_sec,end_sec,
-  title:$('matchTitle').value.trim(),rack_label:$('rackLabel').value.trim(),max_minutes:+$('limit').value}),false);
+ return run(()=>request('/api/sessions/clip','POST',{
+  source_path:sourceInfo.path,start_sec,end_sec,
+  title:$('matchTitle').value.trim(),rack_label:$('rackLabel').value.trim(),
+  max_minutes:+$('limit').value,
+  game_mode:$('gameMode').value,
+  cloth_color:$('clothColor').value
+ }),false);
 });
 $('editSession').onclick=guard(()=>edit(current));
 guard(async()=>{await refresh();await openSession(sessions[0],true)})();
@@ -243,6 +322,8 @@ async function edit(m){
  draft=await request(api(m.id)+'/draft');
  pane(true);draft.cuts??=[];
  $('editTitle').textContent=caption(draft);
+ $('editGameMode').value=draft.game_mode||'9ball';
+ $('editClothColor').value=draft.cloth_color||draft.clothColor||'auto';
  if(!draft.corners){
   $('editorPane').hidden=$('saveDraft').hidden=$('analyze').hidden=true;
   status(m.error||'截取中断，请重新导入',true);return;
@@ -330,7 +411,9 @@ $('undoCut').onclick=()=>{draft.cuts.pop();status();drawSegments()};
 async function save(){
  clip.pause();
  const {id,segments,corners,cuts}=draft;
- await request(api(id)+'/draft','PUT',{segments,corners,cuts});
+ const game_mode=$('editGameMode').value;
+ const cloth_color=$('editClothColor').value;
+ await request(api(id)+'/draft','PUT',{segments,corners,cuts,game_mode,cloth_color});
  await refresh();status('剪辑草稿已保存');
 }
 $('saveDraft').onclick=guard(save);

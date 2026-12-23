@@ -22,21 +22,66 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from cue_track import auto_pipeline as pipeline
 from cue_track.auto_pipeline import read, write
+from cue_track.game_modes import (
+    BROWSER_PLAYABLE_EXTS,
+    CLOTH_COLORS,
+    GAME_MODES,
+    VIDEO_EXTS,
+    get_mode,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB, STORE, WORK, INPUT_DIR = (ROOT / p for p in ("web", "sessions", ".work", "input"))
 
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024  # 8 GB
+
 DEFAULT = dict(
     id="demo",
-    title="CUE-TRACK-3D 交互演示",
+    title="CUE-TRACK-3D 9球演示",
     rack="4 杆战术示例",
     event="Nirvana 台球 · 开源 3D 追踪引擎",
     date="2026",
+    game_mode="9ball",
+    cloth_color="green",
     status="ready",
     dataUrl="data/demo_analysis.json",
     videoUrl=None,
     annotationsUrl="/api/sessions/demo/annotations",
 )
+
+DEMO_8BALL = dict(
+    id="demo_8ball",
+    title="CUE-TRACK-3D 中八演示",
+    rack="3 杆花色清台 + 黑八",
+    event="Nirvana 台球 · 中式八球模式",
+    date="2026",
+    game_mode="8ball",
+    cloth_color="green",
+    status="ready",
+    dataUrl="data/demo_8ball_analysis.json",
+    videoUrl=None,
+    annotationsUrl="/api/sessions/demo_8ball/annotations",
+)
+
+DEMO_SNOOKER = dict(
+    id="demo_snooker",
+    title="CUE-TRACK-3D 斯诺克演示",
+    rack="3 杆 12 尺台示例",
+    event="Nirvana 台球 · 斯诺克模式",
+    date="2026",
+    game_mode="snooker",
+    cloth_color="green",
+    status="ready",
+    dataUrl="data/demo_snooker_analysis.json",
+    videoUrl=None,
+    annotationsUrl="/api/sessions/demo_snooker/annotations",
+)
+
+BUILTINS = {
+    "demo": DEFAULT,
+    "demo_8ball": DEMO_8BALL,
+    "demo_snooker": DEMO_SNOOKER,
+}
 
 CACHE = WORK / "source_meta.json"
 metadata = {}
@@ -63,10 +108,21 @@ def number(n):
     return n
 
 
+def _safe_filename(raw_name):
+    name = Path(unquote(str(raw_name or "")).replace("\\", "/")).name.strip()
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    require(name and name not in (".", ".."), "文件名无效")
+    ext = Path(name).suffix.lower()
+    allowed_str = " / ".join(sorted(VIDEO_EXTS))
+    require(ext in VIDEO_EXTS, f"不支持的视频格式 ({ext or '无后缀'})，支持：{allowed_str}")
+    return name
+
+
 def source(value):
-    require(isinstance(value, str) and "\x00" not in value and value.strip(), "请选择有效的本地 MP4 文件")
+    require(isinstance(value, str) and "\x00" not in value and value.strip(), "请选择有效的本地视频文件")
     p = Path(value.strip()).expanduser().resolve()
-    require(p.suffix.lower() == ".mp4" and p.is_file(), "本地 MP4 文件不存在")
+    ext = p.suffix.lower()
+    require(ext in VIDEO_EXTS and p.is_file(), f"本地视频文件不存在或格式不支持（支持：{' / '.join(sorted(VIDEO_EXTS))}）")
     return p
 
 
@@ -77,12 +133,14 @@ def probe(p):
     with lock:
         if metadata.get(key, {}).get("sig") == sig:
             return metadata[key]["info"]
+    ffprobe = shutil.which("ffprobe")
+    require(ffprobe is not None, "未检测到 ffprobe/FFmpeg，请先安装 FFmpeg 并加入系统 PATH")
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", key],
+        [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", key],
         capture_output=True,
         timeout=40,
     )
-    require(not result.returncode, "无法读取 MP4 信息，请确认已安装 FFmpeg/ffprobe")
+    require(not result.returncode, "无法读取视频信息，请确认文件未损坏且已安装 FFmpeg/ffprobe")
     d = json.loads(result.stdout)
     v = next(
         (s for s in d["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")),
@@ -90,15 +148,22 @@ def probe(p):
     )
     require(v, "未找到视频轨")
     rate = v.get("avg_frame_rate", "0/0")
+    if rate == "0/0":
+        rate = v.get("r_frame_rate", "30/1")
+    duration = float(d["format"].get("duration") or v.get("duration") or 0.0)
+    require(duration > 0, "无法解析视频时长，请尝试先转为 MP4")
+    ext = p.suffix.lower()
     info = dict(
         filename=p.name,
         path=key,
         size_mb=round(sig[0] / 1048576, 2),
-        duration_sec=float(d["format"]["duration"]),
-        width=v["width"],
-        height=v["height"],
-        fps=round(float(Fraction(rate if rate != "0/0" else v["r_frame_rate"])), 3),
+        duration_sec=duration,
+        width=int(v["width"]),
+        height=int(v["height"]),
+        fps=round(float(Fraction(rate if rate != "0/0" else "30/1")), 3),
         audio=any(s["codec_type"] == "audio" for s in d["streams"]),
+        browser_playable=ext in BROWSER_PLAYABLE_EXTS,
+        ext=ext,
     )
     with lock:
         metadata[key] = dict(sig=sig, info=info)
@@ -107,8 +172,8 @@ def probe(p):
 
 
 def session(sid):
-    if sid == "demo":
-        return DEFAULT
+    if sid in BUILTINS:
+        return BUILTINS[sid]
     p = STORE / sid
     if not re.fullmatch("[a-f0-9]{16}", sid) or not (p / "session.json").is_file():
         raise FileNotFoundError
@@ -145,6 +210,11 @@ def start_job(s, clip=False):
     return job.copy()
 
 
+def _normalize_cloth(val):
+    c = str(val or "auto").strip().lower()
+    return c if c in CLOTH_COLORS else "auto"
+
+
 def create(b):
     start, end, limit = number(b["start_sec"]), number(b["end_sec"]), number(b.get("max_minutes", 20))
     require(
@@ -153,6 +223,8 @@ def create(b):
     )
     m = probe(source(b["source_path"]))
     require(0 <= start and end <= m["duration_sec"] + 0.01, "请在视频时长内截取")
+    mode = get_mode(b.get("game_mode", "9ball"))["id"]
+    cloth = _normalize_cloth(b.get("cloth_color", "auto"))
     sid = uuid.uuid4().hex[:16]
     url = "/sessions/" + sid + "/"
     date = re.match(r"(\d{4})(\d\d)(\d\d)", m["filename"])
@@ -161,6 +233,8 @@ def create(b):
         title=str(b.get("title") or m["filename"])[:120],
         rack=str(b.get("rack_label") or "第 1 局")[:40],
         date=".".join(date.groups()) if date else datetime.now().strftime("%Y.%m.%d"),
+        game_mode=mode,
+        cloth_color=cloth,
         source_path=m["path"],
         audio=m["audio"],
         clip_start_sec=start,
@@ -207,14 +281,21 @@ def validate_segments(items, duration):
 
 def annotations(s, b):
     sid = s["id"]
-    p = WEB / "data/user_annotations.json" if sid == "demo" else STORE / sid / "annotations.json"
+    is_builtin = sid in BUILTINS
+    if is_builtin:
+        fname = "user_annotations.json" if sid == "demo" else f"user_annotations_{sid}.json"
+        p = WEB / "data" / fname
+    else:
+        p = STORE / sid / "annotations.json"
+    default_cue = get_mode(s.get("game_mode", "9ball"))["default_cue"]
     data = read(p, dict(session_id=sid, updated_at=None, shots={}))
     for a in data["shots"].values():
-        a.setdefault("cue_type", "big")
+        a.setdefault("cue_type", default_cue)
     if b is not None:
         require(s["status"] == "ready", "分析完成后才能保存标注")
         now = datetime.now().isoformat(timespec="seconds")
-        shots = read(WEB / s["dataUrl"] if sid == "demo" else STORE / sid / "analysis_data.json")["shots"]
+        shots_path = WEB / s["dataUrl"] if is_builtin else STORE / sid / "analysis_data.json"
+        shots = read(shots_path)["shots"]
         count = len(shots)
         if "apply_cue_all" in b:
             cue = b["apply_cue_all"]
@@ -239,7 +320,7 @@ def annotations(s, b):
             require(k.isdecimal() and 1 <= int(k) <= count, "杆号无效")
             x, y, v = (number(a[key]) for key in ("tip_x", "tip_y", "speed"))
             require(math.hypot(x, y) <= 0.650001 and 0.3 <= v <= 12, "打点或力度超出范围")
-            cue = a.get("cue_type", data["shots"].get(str(int(k)), {}).get("cue_type", "big"))
+            cue = a.get("cue_type", data["shots"].get(str(int(k)), {}).get("cue_type", default_cue))
             require(cue in ("big", "small"), "球杆类型无效")
             data["shots"][str(int(k))] = dict(
                 cue_type=cue,
@@ -265,13 +346,40 @@ def _source_dirs():
     return dirs
 
 
+def _builtin_sessions():
+    out = [DEFAULT]
+    for bid in ("demo_8ball", "demo_snooker"):
+        item = BUILTINS[bid]
+        if (WEB / item["dataUrl"]).is_file():
+            out.append(item)
+    return out
+
+
 def api(method, path, b):
+    if method == "GET" and path == "/api/health":
+        ff = shutil.which("ffmpeg")
+        fp = shutil.which("ffprobe")
+        return dict(
+            ok=bool(ff and fp),
+            ffmpeg=ff is not None,
+            ffprobe=fp is not None,
+            input_dir=str(INPUT_DIR),
+            video_exts=sorted(VIDEO_EXTS),
+            modes=[dict(id=m["id"], label=m["label"], default_cue=m["default_cue"]) for m in GAME_MODES.values()],
+        )
     if method == "GET" and path == "/api/sources":
         result = []
+        seen_paths = set()
         for base in _source_dirs():
-            for p in sorted(base.glob("*.mp4")):
+            for p in sorted(base.iterdir()):
+                if not p.is_file() or p.suffix.lower() not in VIDEO_EXTS:
+                    continue
+                resolved = str(p.resolve())
+                if resolved in seen_paths:
+                    continue
+                seen_paths.add(resolved)
                 try:
-                    result.append(probe(source(str(p))))
+                    result.append(probe(p.resolve()))
                 except (ValueError, OSError, KeyError, subprocess.SubprocessError, ZeroDivisionError):
                     continue
         return result
@@ -281,14 +389,14 @@ def api(method, path, b):
         return create(b)
     with lock:
         if method == "GET" and path == "/api/sessions":
-            return [DEFAULT] + [
+            return _builtin_sessions() + [
                 session(p.parent.name)
                 for p in sorted(STORE.glob("*/session.json"), key=lambda p: -p.stat().st_mtime)
                 if re.fullmatch("[a-f0-9]{16}", p.parent.name)
             ]
         if method == "GET" and path.startswith("/api/jobs/") and path[10:] in jobs:
             return jobs[path[10:]].copy()
-        match = re.fullmatch(r"/api/sessions/([a-z0-9]+)(?:/(draft|analyze|annotations))?", path)
+        match = re.fullmatch(r"/api/sessions/([a-z0-9_]+)(?:/(draft|analyze|annotations))?", path)
         if not match:
             raise FileNotFoundError
         sid, action = match.groups()
@@ -296,7 +404,7 @@ def api(method, path, b):
         folder = STORE / sid
         if action == "annotations" and method in ("GET", "PUT"):
             return annotations(s, b if method == "PUT" else None)
-        require(sid != "demo", "内置演示不可删除或剪辑")
+        require(sid not in BUILTINS, "内置演示不可删除或剪辑")
         require(s["status"] != "analyzing", "正在处理，请稍后再试")
         if method == "DELETE" and not action:
             shutil.rmtree(folder)
@@ -310,7 +418,15 @@ def api(method, path, b):
                 require(isinstance(cuts, list) and len(cuts) <= 500, "删除区间过多")
                 for c in cuts:
                     require(0 <= number(c["start_sec"]) < number(c["end_sec"]) <= s["duration_sec"] + 0.0001, "删除区间无效")
-                s.update(cuts=cuts, status="draft")
+                updates = dict(cuts=cuts, status="draft")
+                if "game_mode" in b:
+                    updates["game_mode"] = get_mode(b["game_mode"])["id"]
+                if "cloth_color" in b:
+                    cc = _normalize_cloth(b["cloth_color"])
+                    updates["cloth_color"] = cc
+                    if cc in ("green", "blue", "gray"):
+                        updates["clothColor"] = cc
+                s.update(**updates)
                 write(folder / "segments.json", segments)
                 write(folder / "session.json", s)
             return dict(s, session=s, segments=segments)
@@ -355,13 +471,55 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(raw)
 
+    def handle_upload(self, url):
+        qs = parse_qs(url.query)
+        raw_name = (qs.get("filename") or [self.headers.get("X-Filename", "")])[0]
+        safe_name = _safe_filename(raw_name)
+        size = int(self.headers.get("Content-Length", "0") or 0)
+        require(0 < size <= MAX_UPLOAD_BYTES, f"视频大小无效或超过 {MAX_UPLOAD_BYTES // (1024**3)} GB 上限")
+        INPUT_DIR.mkdir(parents=True, exist_ok=True)
+        dest = INPUT_DIR / safe_name
+        if dest.exists():
+            stem, ext = dest.stem, dest.suffix
+            dest = INPUT_DIR / f"{stem}_{uuid.uuid4().hex[:6]}{ext}"
+        tmp = dest.with_name(f".upload_{uuid.uuid4().hex}.tmp")
+        remaining = size
+        try:
+            with tmp.open("wb") as out:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        raise ValueError("上传中断，请重试")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            tmp.replace(dest)
+            info = probe(dest)
+            return self.reply(200, info)
+        except Exception:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
+
     def media(self, p):
         if not p.is_file():
             raise FileNotFoundError
         mime = (
-            {".js": "text/javascript", ".mjs": "text/javascript", ".mp4": "video/mp4", ".glb": "model/gltf-binary"}.get(
-                p.suffix.lower()
-            )
+            {
+                ".js": "text/javascript",
+                ".mjs": "text/javascript",
+                ".mp4": "video/mp4",
+                ".m4v": "video/mp4",
+                ".mov": "video/quicktime",
+                ".webm": "video/webm",
+                ".mkv": "video/x-matroska",
+                ".avi": "video/x-msvideo",
+                ".ts": "video/mp2t",
+                ".flv": "video/x-flv",
+                ".glb": "model/gltf-binary",
+            }.get(p.suffix.lower())
             or mimetypes.guess_type(str(p))[0]
             or "application/octet-stream"
         )
@@ -432,6 +590,8 @@ class Handler(BaseHTTPRequestHandler):
             get = self.command in ("GET", "HEAD")
             if get and path == "/api/video-stream":
                 return self.media(source(parse_qs(url.query).get("path", [""])[0]))
+            if self.command == "POST" and path == "/api/sources/upload":
+                return self.handle_upload(url)
             if path.startswith("/api/"):
                 size = int(self.headers.get("Content-Length", 0))
                 require(0 <= size <= 2000000, "请求过大")

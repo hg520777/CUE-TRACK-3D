@@ -4,8 +4,13 @@
 <link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="studio.css"><link rel="stylesheet" href="workbench.css"><script defer src="app.js"></script><script defer src="workbench.js"></script></head>
 <body>
 <header><div class="wrap bar"><div class="brand"><svg width="36" height="36" viewBox="0 0 40 40" fill="currentColor"><circle cx="12" cy="11" r="8"/><circle cx="30" cy="11" r="8"/><circle cx="21" cy="27" r="8"/><path d="M4 33 33 4" stroke="#101311" stroke-width="3"/></svg><b>CUE-TRACK-3D</b></div><div class="event">Nirvana 台球 · 开源 3D 追踪引擎<span>MIT License</span></div>
-<div class="gap"></div><select id="sessionSelect" aria-label="切换分析项目"></select><button id="openWorkbench" class="primary">导入 / 剪辑本地视频</button><button hidden id="editSession">编辑本局</button><button hidden id="jump" class="accent" data-icon="layers">侧机位复原</button><button id="info" data-icon="book">架构说明</button></div></header>
+<div class="gap"></div><select id="sessionSelect" aria-label="切换分析项目或演示模式"></select><button id="openWorkbench" class="primary">导入 / 剪辑本地视频</button><button hidden id="editSession">编辑本局</button><button hidden id="jump" class="accent" data-icon="layers">侧机位复原</button><button id="info" data-icon="book">使用指南</button></div></header>
 <main class="wrap">
+<div id="onboardingBar" class="onboard">
+ <span><b>3 步快速上手：</b> ① 直接把视频拖进页面（支持 MP4/MOV/MKV/WebM/AVI）　→　② 选 <b>9 球 / 中八 / 斯诺克</b> 与台呢颜色　→　③ 对齐四角一键生成 3D</span>
+ <button id="onboardImport">立即导入</button>
+ <button id="onboardClose" aria-label="关闭提示">×</button>
+</div>
 <section class="heading"><div class="match"><h1>CUE-TRACK-3D <i>×</i> Nirvana 台球</h1><span>4 杆战术示例</span></div><div class="summary" id="summary"></div></section>
 <section class="panes">
 <article><div class="title"><h2 data-icon="video">追踪视图</h2><span class="muted" id="cam">CV 顶视模拟视图</span><div class="gap"></div><button id="overlay" class="switch" aria-pressed="true">轨迹叠加</button><div class="opts"><button id="layers" title="轨迹选项" aria-expanded="false" aria-label="轨迹选项" data-icon="down"></button><div id="options" hidden><label><input type="checkbox" id="cue" checked>母球轨迹</label><label><input type="checkbox" id="object" checked>彩球轨迹</label><label><input type="checkbox" id="contact" checked>碰撞与吃库</label><label><input type="checkbox" id="pocket" checked>进袋提示</label></div></div><button data-icon="expand" id="expand" title="全屏回放" aria-label="全屏回放"></button></div>
@@ -61,18 +66,43 @@
 <footer><span>CUE-TRACK-3D (MIT) · Powered by Nirvana 台球</span><a hidden target="_blank">标定网格 ↗</a><a hidden target="_blank">全局球路图 ↗</a><a href="data/demo_analysis.json" download>下载数据 ↓</a></footer>
 </main>
 <dialog id="workbenchDialog" aria-label="本地视频剪辑工作台">
- <div class="wbHead"><h2>视频追踪工作台</h2><span id="stepOne">01　选视频与截盘</span><span id="stepTwo">02　剪辑与校台</span><span id="stepThree">03　生成 3D</span><div class="gap"></div><button id="exitW" aria-label="关闭工作台" data-icon="close"></button></div>
+ <div class="wbHead"><h2>视频追踪工作台</h2><span id="stepOne">01　拖入视频与选模式</span><span id="stepTwo">02　剪辑与校台</span><span id="stepThree">03　生成 3D</span><div class="gap"></div><button id="exitW" aria-label="关闭工作台" data-icon="close"></button></div>
+ <div id="ffmpegWarn" class="ffmpegWarn" hidden>未检测到 FFmpeg / ffprobe！请先安装 FFmpeg 并加入系统 PATH，否则无法解析和截取本地视频。</div>
  <div id="importPane" class="wbGrid">
   <div><div class="wbLine"><h2>原片预览</h2><span class="muted" id="meta"></span></div>
+   <div id="dropZone" class="dropZone" tabindex="0" role="button" aria-label="拖拽或点击选择本地视频文件">
+    <input type="file" id="filePicker" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v,.ts,.flv,video/*" hidden>
+    <b>拖拽视频到这里，或点击选择本地视频文件</b>
+    <small>支持 MP4 / MOV / MKV / WebM / AVI / M4V / TS / FLV（最大 8 GB，仅保存在本机 input/ 目录）</small>
+   </div>
+   <div id="uploadBarWrap" class="uploadBarWrap" hidden><span id="uploadLabel">正在上传…</span><progress id="uploadBar" max="100" value="0"></progress></div>
+   <div id="formatHint" class="formatHint" hidden>当前格式浏览器可能无法直接预览画面，无需担心：请直接填写起止时间并点击「截取并自动检测出杆」，后台 FFmpeg 会自动转码为标准 30fps MP4。</div>
    <video id="preview" controls preload="metadata" playsinline></video>
    <div class="wbLine rangeInputs"><button id="setStart">设为起点</button><input id="startTime" value="00:00:00" aria-label="起点"><span>→</span><input id="endTime" value="00:02:00" aria-label="终点"><button id="setEnd">设为终点</button><div class="gap"></div><output id="selection"></output></div>
   </div>
   <div class="wbSide"><div class="wbLine"><h2>本地视频</h2><small>input/ 目录</small></div>
    <div id="sourceList"></div>
-   <div class="wbLine"><input id="localPath" placeholder="本地 MP4 视频的完整路径（支持 Windows / macOS / Linux）"><button id="probe">读取视频</button></div>
+   <div class="wbLine"><input id="localPath" placeholder="也可粘贴本地视频完整路径（支持 Windows / macOS / Linux）"><button id="probe">读取路径</button></div>
+   <div class="fields">
+    <label>球类模式
+     <select id="gameMode">
+      <option value="9ball">中式九球 / 普尔 9 球 (9 尺台)</option>
+      <option value="8ball">中式八球 / 美式 8 球 (全色/花色/黑八)</option>
+      <option value="snooker">斯诺克 (12 尺台 · 15 红球 + 6 彩球)</option>
+     </select>
+    </label>
+    <label>台呢颜色
+     <select id="clothColor">
+      <option value="auto">自动 (绿/蓝/灰)</option>
+      <option value="green">绿色台呢</option>
+      <option value="blue">电光蓝台呢</option>
+      <option value="gray">高级灰台呢</option>
+     </select>
+    </label>
+   </div>
    <div class="fields"><label>比赛名称<input id="matchTitle" maxlength="120"></label><label>局次<input id="rackLabel" value="第 1 局" maxlength="40"></label></div>
    <div class="wbLine"><h2>截盘上限</h2><div class="gap"></div><select id="limit"><option value="20">默认 20 分钟</option><option value="30">最高 30 分钟</option></select></div>
-   <small>至少截取 5 秒。检测将保留出杆前 5 秒和停球后 1 秒。</small>
+   <small>至少截取 5 秒。静音或强 BGM 视频会自动切换为纯视觉运动分杆。</small>
   </div>
  </div>
  <div id="editorPane" class="wbGrid" hidden>
@@ -83,7 +113,21 @@
    <div class="wbLine tools"><button id="toggleSeg"></button><button id="trimIn">设为入点</button><button id="trimStrike">设为出杆</button><button id="trimOut">设为出点</button><button id="newSeg">＋ 从当前画面新增一杆</button></div>
    <div class="wbLine rangeInputs"><b>划选删除</b><button id="cutFrom">起点</button><input id="cutLo" aria-label="删除起点" placeholder="00:00:00">—<input id="cutHi" aria-label="删除终点" placeholder="00:00:00"><button id="cutTo">终点</button><button id="cutApply">删除区间</button><button id="undoCut">撤回</button></div>
   </div>
-  <div class="wbSide"><div class="wbLine"><h2>四角校台</h2><small>拖动圆点对准库边内沿</small><div class="gap"></div><button id="resetCal">重置</button></div>
+  <div class="wbSide">
+   <div class="wbLine"><h2>识别设置</h2>
+    <select id="editGameMode" aria-label="编辑球类模式">
+     <option value="9ball">9 球</option>
+     <option value="8ball">中八</option>
+     <option value="snooker">斯诺克</option>
+    </select>
+    <select id="editClothColor" aria-label="编辑台呢颜色">
+     <option value="auto">自动</option>
+     <option value="green">绿呢</option>
+     <option value="blue">蓝呢</option>
+     <option value="gray">灰呢</option>
+    </select>
+   </div>
+   <div class="wbLine"><h2>四角校台</h2><small>拖动圆点对准库边内沿</small><div class="gap"></div><button id="resetCal">重置</button></div>
    <div id="calibration"><img id="calFrame" alt="俯视标定帧"><svg id="edges"><polygon/></svg></div>
    <div class="wbLine"><h2>出杆片段</h2><small id="shotTotal"></small><div class="gap"></div><small>点击定位至入点</small></div>
    <div id="segList"></div>
